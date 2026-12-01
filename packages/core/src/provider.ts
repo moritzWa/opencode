@@ -455,7 +455,7 @@ const layer = Layer.effect(
           },
         }
       },
-      notify: () => notify,
+      notify: () => notify("transform"),
     })
     // Registrations may outlive a borrowed service layer; their later disposal must
     // not query dependencies that have already closed.
@@ -497,20 +497,28 @@ const layer = Layer.effect(
       }
     })
     let published: Snapshot | undefined
-    const notify: Effect.Effect<void> = Effect.gen(function* () {
-      const value = yield* snapshot()
-      if (value === published) return
-      published = value
-      yield* bus.publish(
-        Provider.Event.Updated,
-        {},
-        {
-          location: { directory: location.directory, workspaceID: location.workspaceID },
-        },
-      )
-    })
+    // `trigger` names what rebuilt the catalog: a transform registration or reload, or an integration/credential event.
+    const notify = (trigger: string): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        const value = yield* snapshot()
+        if (value === published) return
+        published = value
+        // One line per published catalog, so a catalog that loses its providers can be traced to what rebuilt it.
+        yield* Effect.logInfo("provider catalog updated", {
+          trigger,
+          directory: location.directory,
+          providers: value.providers.map((provider) => provider.id).join(","),
+        })
+        yield* bus.publish(
+          Provider.Event.Updated,
+          {},
+          {
+            location: { directory: location.directory, workspaceID: location.workspaceID },
+          },
+        )
+      })
     yield* bus.subscribe([Integration.Event.Updated, Credential.Event.Switched]).pipe(
-      Stream.runForEach(() => notify),
+      Stream.runForEach((event) => notify(event.type)),
       Effect.forkScoped({ startImmediately: true }),
     )
     return Service.of({

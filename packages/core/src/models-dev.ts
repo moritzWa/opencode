@@ -715,7 +715,8 @@ export const layer = (options?: Options) =>
       const loadFromCache = Effect.fnUntraced(function* () {
         const value = yield* kv.get(key)
         const cached = Schema.decodeUnknownOption(Cache)(value)
-        if (Option.isSome(cached))
+        // An empty catalog cached before refreshes rejected them would hide every provider until the next change.
+        if (Option.isSome(cached) && Object.keys(cached.value.body).length > 0)
           return {
             catalog: cached.value.body,
             updatedAt: cached.value.updatedAt,
@@ -785,6 +786,7 @@ export const layer = (options?: Options) =>
         const response = yield* fetchApi()
         if (!response) return {}
         const catalog = yield* decodeCatalog(response.text)
+        if (Object.keys(catalog).length === 0) return catalog
         yield* writeCache(response.text, response.etag)
         return catalog
       })
@@ -823,7 +825,8 @@ export const layer = (options?: Options) =>
                 Schema.decodeUnknownOption(CacheMeta)((yield* kv.get(metaKey)) ?? (yield* kv.get(key))),
               )
               if (!force && stored && Date.now() - stored.updatedAt < Duration.toMillis(ttl)) return
-              const response = yield* fetchApi(force ? undefined : stored?.etag)
+              // Only revalidate with an ETag a digest backs, so a 304 can't keep an empty or legacy cache.
+              const response = yield* fetchApi(!force && stored?.digest ? stored.etag : undefined)
               const digest = response && bodyDigest(response.text)
               // models.dev rarely changes between polls; skip invalidation and
               // the Refreshed event for a byte-identical body so downstream
@@ -833,9 +836,16 @@ export const layer = (options?: Options) =>
                 return
               }
               if (!response) return
-              yield* decodeCatalog(response.text)
+              const catalog = yield* decodeCatalog(response.text)
+              // models.dev has served `{}` while deploying. Publishing it would drop every catalog provider in every
+              // Location at once (the TUI then falls back to its free-models picker), so keep the current catalog.
+              if (Object.keys(catalog).length === 0) {
+                yield* Effect.logWarning("ignored empty models.dev catalog", { source })
+                return
+              }
               yield* writeCache(response.text, response.etag, digest)
               yield* Effect.forEach(caches, ([, invalidate]) => invalidate, { discard: true })
+              yield* Effect.logInfo("models.dev catalog changed", { providers: Object.keys(catalog).length })
               yield* bus.publish(ModelsDev.Event.Refreshed, {}, { global: true })
             }),
           )
