@@ -4031,6 +4031,40 @@ describe("SessionRunnerLLM", () => {
     expect(s.requests[1]?.maxTokens).toBeGreaterThan(99_000 - 50_000 - 200)
   })
 
+  scenario("compacts again when the provider's count outgrows a small local transcript", function* (s) {
+    s.currentModel = fittedOutputModel
+    yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "text-regrow-first", 90_000))
+    yield* s.runPrompt("Earlier question")
+    // The first count after the summary is under the 84k ceiling, so the provider counts what we send.
+    yield* s.llm.push(
+      TestLLM.text("## Objective\n- Preserve the task", "text-regrow-summary"),
+      TestLLM.textWithUsage("Continued", "text-regrow-second", 20_000),
+    )
+    yield* s.runPrompt("Continue")
+    expect((yield* s.context).map((message) => message.type)).toEqual(["compaction", "assistant"])
+
+    // The provider now counts 95k for a transcript of a few hundred characters, as a tokenizer does for dense code.
+    yield* s.llm.push(TestLLM.textWithUsage("Grown", "text-regrow-grown", 95_000))
+    yield* s.runPrompt("Keep going")
+    s.requests.length = 0
+    yield* s.llm.push(
+      TestLLM.text("## Objective\n- Preserve the updated task", "text-regrow-summary-2"),
+      TestLLM.text("Final", "text-regrow-final"),
+    )
+    yield* s.runPrompt("Next")
+
+    // The background summary must be swapped in. If it is discarded, the turn goes out uncompacted with only the 4k
+    // left in the window as its output limit, which cuts off long replies and tool calls.
+    expect(s.requests).toHaveLength(2)
+    expect(userTexts(s.requests[0]).at(-1)).toBe(SessionCompaction.buildPrompt(true))
+    expect(s.requests[1]?.messages).toHaveLength(1)
+    expect(s.requests[1]?.maxTokens).toBe(64_000)
+    expect((yield* s.context)[0]).toMatchObject({
+      type: "compaction",
+      summary: "## Objective\n- Preserve the updated task",
+    })
+  })
+
   scenario("caps the output limit a large model advertises", function* (s) {
     s.currentModel = largeOutputModel
     yield* s.llm.push(TestLLM.text("Answer", "text-large-output"))

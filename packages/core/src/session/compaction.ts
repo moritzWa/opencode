@@ -484,6 +484,10 @@ export const layer = Layer.effect(
       if (total(estimate ?? estimatePrompt(context)) < ceiling) return false
       const previous = previousCompaction(messages)
       if (previous && !SessionHistory.isNativeCompaction(previous)) {
+        // A provider that counted the first response after the summary under the ceiling counts what we send, so
+        // later growth is real even when the local estimate runs low, and compacting again can shrink it.
+        const first = messages.find((message) => hasMeasuredPrompt(message, context.model.ref))
+        if (first?.type === "assistant" && first.tokens && promptTokens(first.tokens) < ceiling) return true
         // A stateful provider can count discarded history that another local summary cannot shrink.
         const base = transcript(context, messages)
         const sent = SessionModelRequest.boundImages(
