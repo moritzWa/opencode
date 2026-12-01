@@ -588,6 +588,13 @@ it.effect("auto compaction estimates current content against the buffered prompt
       state: { status: "completed", input: {}, content: [{ type: "text", text: "x".repeat(400_000) }] },
     })
     expect(yield* due({ ...grown, messages: [summary, { ...assistant, content: [huge] }] })).toBe(true)
+    // A provider whose first count after the summary was under the ceiling counts what we send. Its later counts
+    // are real, even when the local estimate of the small transcript stays under the ceiling.
+    const shrunk = { ...assistant, tokens: input(20_000, contextLimited).messages[0].tokens }
+    expect(
+      yield* due({ ...grown, messages: [summary, shrunk, { ...assistant, id: SessionMessage.ID.create() }] }),
+    ).toBe(true)
+    expect(yield* due({ ...grown, messages: [summary, shrunk] })).toBe(false)
   }),
 )
 
