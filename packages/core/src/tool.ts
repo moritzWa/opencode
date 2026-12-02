@@ -25,6 +25,7 @@ import {
   definition,
   effectiveName,
   execute,
+  makeDefinition,
   normalizedName,
   normalizeContent,
 } from "./tool/runtime.js"
@@ -537,7 +538,7 @@ function register(id: string, tool: Tool.Info): Result.Result<ToolDefinition, Re
       new RegistrationError({ name: id, message: `Invalid tool definition ${id}: input must be a schema` }),
     )
   const direct = Result.try({
-    try: () => ToolDefinition.make(definition(tool)),
+    try: () => makeDefinition(tool),
     catch: (error) =>
       new RegistrationError({ name: id, message: `Invalid tool definition ${id}: ${schemaMakeError(error)}` }),
   })
@@ -556,7 +557,7 @@ function register(id: string, tool: Tool.Info): Result.Result<ToolDefinition, Re
       new RegistrationError({ name: id, message: `Invalid tool definition ${id}: input must be a schema` }),
     )
   const overridden = Result.try({
-    try: () => ToolDefinition.make(definition(tool, true)),
+    try: () => makeDefinition(tool, true),
     catch: (error) =>
       new RegistrationError({ name: id, message: `Invalid tool definition ${id}: ${schemaMakeError(error)}` }),
   })

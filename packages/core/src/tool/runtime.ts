@@ -1,6 +1,6 @@
 export * as ToolRuntime from "./runtime.js"
 
-import { emptyInputJsonSchema, ToolFailure, type ToolDefinition } from "@opencode/ai/effect"
+import { emptyInputJsonSchema, ToolDefinition, ToolFailure } from "@opencode/ai/effect"
 import { isRecord } from "@opencode/util/record"
 import { Tool } from "@opencode/schema/tool"
 import type { StandardJSONSchemaV1, StandardSchemaV1 } from "@standard-schema/spec"
@@ -37,6 +37,58 @@ export const definition = (tool: Tool.Info<any, any>, codemode = false): ToolDef
     ...(tool.freeform && { freeform: tool.freeform }),
     ...(output === undefined ? {} : { outputSchema: outputJsonSchema(output) }),
   }
+}
+
+// `ToolDefinition.make` validates the whole JSON Schema tree. Every Location re-registers every MCP tool on each
+// registry reload, so one server-wide reload converted ~380 tools in each of ~40 Locations and blocked the event loop
+// for seconds. A definition is plain data derived only from the fields keyed below, so equal content shares one
+// instance across Locations and reloads.
+const DEFINITION_CACHE_LIMIT = 4096
+const definitionCache = new Map<string, ToolDefinition>()
+const objectIds = new WeakMap<object, number>()
+let nextObjectId = 0
+
+const identityKey = (value: unknown) => {
+  if ((typeof value !== "object" && typeof value !== "function") || value === null) return String(value)
+  let id = objectIds.get(value)
+  if (id === undefined) {
+    id = ++nextObjectId
+    objectIds.set(value, id)
+  }
+  return "#" + id
+}
+
+// Raw JSON Schema (MCP and JavaScript plugins) is keyed by content so separate Locations share an entry; Effect,
+// Standard Schema and other schema objects are keyed by identity.
+const schemaKey = (schema: unknown): string | undefined => {
+  if (schema === undefined || schema === null) return "-"
+  if (isRecord(schema) && !Schema.isSchema(schema) && !isStandardSchema(schema as Tool.ValueSchema<any>)) {
+    try {
+      return "j" + JSON.stringify(schema)
+    } catch {
+      return undefined
+    }
+  }
+  return identityKey(schema)
+}
+
+export const makeDefinition = (tool: Tool.Info<any, any>, codemode = false): ToolDefinition => {
+  const overrides = codemodeOverrides(tool, codemode)
+  const input = schemaKey(overrides?.input ?? tool.input)
+  const output = schemaKey(overrides?.output ?? tool.output)
+  let key: string | undefined
+  if (input !== undefined && output !== undefined) {
+    try {
+      key = JSON.stringify([effectiveName(tool), overrides?.description ?? tool.description, tool.freeform ?? null, input, output])
+    } catch {}
+  }
+  if (key === undefined) return ToolDefinition.make(definition(tool, codemode))
+  const cached = definitionCache.get(key)
+  if (cached) return cached
+  const made = ToolDefinition.make(definition(tool, codemode))
+  if (definitionCache.size >= DEFINITION_CACHE_LIMIT) definitionCache.clear()
+  definitionCache.set(key, made)
+  return made
 }
 
 export const execute = (tool: Tool.Info<any, any>, input: unknown, context: Tool.Context) =>

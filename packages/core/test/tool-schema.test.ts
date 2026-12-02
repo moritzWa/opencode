@@ -7,7 +7,7 @@ import { Session } from "@opencode/schema/session"
 import { SessionMessage } from "@opencode/schema/session-message"
 import type { Info } from "@opencode/schema/tool"
 import { Tool } from "../src/tool"
-import { definition, execute } from "../src/tool/runtime"
+import { definition, execute, makeDefinition } from "../src/tool/runtime"
 
 const context = {
   sessionID: Session.ID.make("ses_tool_schema"),
@@ -570,4 +570,28 @@ test("missing external input schemas fall back to an empty schema", () => {
     description: "External tool",
     inputSchema: {},
   })
+})
+
+test("equal tool definitions are shared across registrations", () => {
+  const raw = () => ({ type: "object", properties: { query: { type: "string" } }, required: ["query"] }) as const
+  const tool = (description: string, input: object): Info => ({
+    name: "search",
+    description,
+    input: input as Info["input"],
+    execute: () => Effect.succeed({ output: undefined }),
+  })
+
+  // Separate Locations hold separate but equal MCP schema objects.
+  const first = makeDefinition(tool("Search", raw()))
+  const second = makeDefinition(tool("Search", raw()))
+  expect(second).toBe(first)
+  expect(first).toEqual(definition(tool("Search", raw())))
+
+  expect(makeDefinition(tool("Find", raw()))).not.toBe(first)
+  expect(makeDefinition(tool("Search", { ...raw(), required: [] }))).not.toBe(first)
+
+  // Effect schemas are keyed by identity.
+  const schema = Schema.Struct({ query: Schema.String })
+  expect(makeDefinition(tool("Search", schema))).toBe(makeDefinition(tool("Search", schema)))
+  expect(makeDefinition(tool("Search", Schema.Struct({ query: Schema.String })))).not.toBe(makeDefinition(tool("Search", schema)))
 })
