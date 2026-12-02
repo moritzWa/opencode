@@ -46,6 +46,8 @@ export const definition = (tool: Tool.Info<any, any>, codemode = false): ToolDef
 const DEFINITION_CACHE_LIMIT = 4096
 const definitionCache = new Map<string, ToolDefinition>()
 const objectIds = new WeakMap<object, number>()
+// A Location registers the same schema objects on every reload, so key each object once.
+const contentKeys = new WeakMap<object, string | undefined>()
 let nextObjectId = 0
 
 const identityKey = (value: unknown) => {
@@ -63,11 +65,13 @@ const identityKey = (value: unknown) => {
 const schemaKey = (schema: unknown): string | undefined => {
   if (schema === undefined || schema === null) return "-"
   if (isRecord(schema) && !Schema.isSchema(schema) && !isStandardSchema(schema as Tool.ValueSchema<any>)) {
+    if (contentKeys.has(schema)) return contentKeys.get(schema)
+    let key: string | undefined
     try {
-      return "j" + JSON.stringify(schema)
-    } catch {
-      return undefined
-    }
+      key = "j" + JSON.stringify(schema)
+    } catch {}
+    contentKeys.set(schema, key)
+    return key
   }
   return identityKey(schema)
 }
