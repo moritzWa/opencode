@@ -284,7 +284,9 @@ const unwritable = () =>
 // A value from a program is a plain copy, so its functions are among its own entries.
 const method = (value: unknown, key: string) => {
   if (typeof value !== "object" || value === null) return undefined
-  const found: unknown = Object.entries(value).find(([name]) => name === key)?.[1]
+  // Not Object.entries: a Uint8Array or ArrayBuffer of a few MB would build one entry per byte just to look up a name.
+  if (!Object.prototype.propertyIsEnumerable.call(value, key)) return undefined
+  const found: unknown = (value as Record<string, unknown>)[key]
   return typeof found === "function" ? found : undefined
 }
 
