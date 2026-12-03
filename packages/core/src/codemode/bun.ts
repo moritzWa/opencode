@@ -233,8 +233,12 @@ const put = (
             ? ""
             : text((yield* target.environment.files.read(target.absolute)).bytes)
         const status = type === undefined ? "added" : "modified"
+        // A line diff of a multi-hundred-KB file blocks the server's event loop for seconds; past this size the write
+        // is authorized without a diff preview.
         const preview =
-          after !== undefined && before !== undefined ? fileDiff(target.resource, before, after, status) : undefined
+          after !== undefined && before !== undefined && before.length + after.length <= MAX_DIFF_PREVIEW_CHARS
+            ? fileDiff(target.resource, before, after, status)
+            : undefined
         yield* host.fileWrite.authorize(target, host.context, preview)
         yield* options.append
           ? host.fileMutation.append({ target, content: bytes })
@@ -247,6 +251,8 @@ const put = (
       }).pipe(host.fileMutation.withLock([target]))
     }),
   )
+
+const MAX_DIFF_PREVIEW_CHARS = 400_000
 
 const typeOf = (files: Environment.Files, absolute: string) =>
   files.stat(absolute).pipe(
