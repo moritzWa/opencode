@@ -199,10 +199,28 @@ export const testLayer = Layer.effectContext(
   }),
 )
 
+function coalesceIdentical(publish: (update: Update) => void): (update: Update) => void {
+  const queue: Update[] = []
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return (update) => {
+    const last = queue[queue.length - 1]
+    if (last && last.path === update.path && last.type === update.type) return
+    queue.push(update)
+    if (timer) return
+    timer = setTimeout(() => {
+      timer = undefined
+      for (const item of queue.splice(0)) publish(item)
+    }, 50)
+  }
+}
+
 export const nativeLayer = Layer.succeed(
   Native,
   Native.of({
-    subscribe: (input) => {
+    subscribe: (rawInput) => {
+      // A burst of identical events for one path (a sync tool rewriting a skills folder, a build) publishes once per 50 ms
+      // window: every event is a PubSub publish to every subscribing Location on the server's single thread.
+      const input = { ...rawInput, publish: coalesceIdentical(rawInput.publish) }
       if (input.type === "file" || input.type === "entries") {
         const directory = input.type === "file" ? path.dirname(input.target) : input.target
         const names = new Set(input.type === "file" ? [path.basename(input.target)] : input.names)
