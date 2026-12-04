@@ -64,6 +64,7 @@ import { Config } from "@opencode/core/config"
 import { Document, Info } from "@opencode/schema/config"
 import { ConfigCompaction } from "@opencode/schema/config/compaction"
 import { Tool } from "@opencode/core/tool"
+import { ToolOutput } from "@opencode/core/tool-output"
 import type { Info as ToolInfo } from "@opencode/schema/tool"
 import {
   InstructionStateTable,
@@ -108,6 +109,10 @@ import { Expected } from "./lib/session-message"
 import { permissionLayer } from "./lib/permission"
 import { agentHost, modelHost, host, noProviders } from "./plugin/host"
 import { CodeModeInstructions } from "@opencode/core/codemode/instructions"
+import { CodeModeJob } from "@opencode/core/codemode/job"
+import { Flag } from "@opencode/core/flag"
+import { BackgroundResultTool } from "@opencode/core/tool/plugin/background-result"
+import { registerToolPlugin } from "./lib/tool"
 
 const emptyCodeMode = `${CodeModeInstructions.render({ total: 0, namespaces: [] })}\n\n`
 type ToolBarrier = {
@@ -528,6 +533,7 @@ const layer = Layer.unwrap(
         Agent.node,
         Model.node,
         Tool.node,
+        ToolOutput.node,
         PluginHooks.node,
         Job.node,
         echoNode,
@@ -658,6 +664,235 @@ const scenario = (
       return yield* body(s)
     }),
   )
+
+const backgroundResultScenario = Effect.fnUntraced(function* (
+  s: Scenario,
+  options?: { timeout?: number; parallel?: boolean },
+) {
+  yield* registerToolPlugin(BackgroundResultTool.Plugin)
+  const jobs = yield* Job.Service
+  const hooks = yield* PluginHooks.Service
+  const completed = yield* Deferred.make<Tool.NormalizedResult>()
+  const reading = yield* Deferred.make<void>()
+  yield* hooks.register("tool", "execute.before", (event) =>
+    event.tool === "background_result" ? Deferred.succeed(reading, undefined).pipe(Effect.asVoid) : Effect.void,
+  )
+  const run = yield* CodeModeJob.make(jobs, s.session.synthetic, yield* Effect.scope).pipe(
+    Effect.provide(Flag.testLayer([], { overrides: "full_codemode" })),
+  )
+  if (!run) return yield* Effect.die("Code Mode job runner unavailable")
+  const background = yield* run(
+    {
+      sessionID,
+      agent: Agent.ID.make("build"),
+      messageID: SessionMessage.ID.create(),
+      id: Tool.CallID.make("call-background-source"),
+      progress: () => Effect.void,
+    },
+    () => Deferred.await(completed),
+    { background: true },
+  )
+  const jobID = String(background.metadata?.jobID)
+  const file = process.env.OPENCODE_BACKGROUND_REPLAY_FIXTURE
+  const fixture = file
+    ? Schema.decodeUnknownSync(
+        Schema.Array(
+          Schema.Struct({
+            metadata: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+            text: Schema.String,
+          }),
+        ),
+      )(yield* Effect.promise(() => Bun.file(file).json()))
+    : []
+  const text = fixture.findLast((item) => item.metadata?.source === "codemode")?.text ?? "terminal result"
+  yield* s.admit("Read the background result without a redundant completion step")
+  yield* s.llm.push(
+    options?.parallel
+      ? TestLLM.toolCalls(
+          LLMEvent.toolCall({ id: "call-background-result", name: "background_result", input: { jobID } }),
+          LLMEvent.toolCall({ id: "call-background-result-second", name: "background_result", input: { jobID } }),
+        )
+      : TestLLM.toolCall("call-background-result", "background_result", {
+          jobID,
+          ...(options?.timeout === undefined ? {} : { timeout: options.timeout }),
+        }),
+    TestLLM.text("Handled", "handled-result"),
+  )
+  return { jobs, hooks, completed, reading, text, jobID }
+})
+
+const readBackgroundToolResult = Effect.fnUntraced(function* (s: Scenario) {
+  const messages = yield* s.context
+  const tool = messages
+    .flatMap((item) => (item.type === "assistant" ? item.content : []))
+    .find((item) => item.type === "tool" && item.name === "background_result")
+  if (tool?.type !== "tool" || tool.state.status !== "completed")
+    return yield* Effect.die("missing background_result tool success")
+  const part = tool.state.content.find((item) => item.type === "text")
+  if (part?.type !== "text") return yield* Effect.die("missing result text")
+  return Schema.decodeUnknownSync(
+    Schema.Struct({
+      status: Schema.String,
+      state: Schema.optionalKey(Schema.String),
+      output: Schema.optionalKey(Schema.String),
+    }),
+  )(JSON.parse(part.text))
+})
+
+scenario(
+  "background_result consumes a running Code Mode result in the real runner without a synthetic step",
+  function* (s) {
+    const h = yield* backgroundResultScenario(s)
+    const running = yield* s.resume.pipe(Effect.forkChild)
+    yield* Deferred.await(h.reading)
+    yield* Deferred.succeed(h.completed, { content: [{ type: "text", text: h.text }], output: h.text })
+    yield* Fiber.join(running)
+    const messages = yield* s.context
+    const synthetics = messages.filter(
+      (item) => item.type === "synthetic" && item.metadata?.source === "codemode",
+    ).length
+    const result = yield* readBackgroundToolResult(s)
+    const baseline = process.env.OPENCODE_BACKGROUND_REPLAY_BASELINE === "1"
+    console.log(
+      JSON.stringify({
+        scenario: "background_result",
+        baseline,
+        requests: s.requests.length,
+        synthetics,
+        status: result.status,
+      }),
+    )
+    expect(s.requests).toHaveLength(baseline ? 3 : 2)
+    expect(synthetics).toBe(baseline ? 1 : 0)
+    expect(result.status).toBe(baseline ? "observed" : "consumed")
+    expect(result.output).toBe(h.text)
+    expect(yield* h.jobs.pendingBackground).toEqual([])
+    expect(yield* s.inbox).toEqual([])
+  },
+)
+
+scenario("background_result preserves Code Mode attachment paths before consuming the outcome", function* (s) {
+  const h = yield* backgroundResultScenario(s)
+  const running = yield* s.resume.pipe(Effect.forkChild)
+  yield* Deferred.await(h.reading)
+  yield* Deferred.succeed(h.completed, {
+    content: [
+      { type: "text", text: h.text },
+      { type: "file", mime: "text/plain", uri: "data:text/plain;base64,YXR0YWNobWVudA==" },
+    ],
+    output: h.text,
+  })
+  yield* Fiber.join(running)
+  const result = yield* readBackgroundToolResult(s)
+  expect(result.status).toBe("consumed")
+  expect(result.output).toStartWith(h.text)
+  const file = result.output?.split("\n").at(-1)
+  if (!file) return yield* Effect.die("attachment path missing")
+  expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("attachment")
+  expect(s.requests).toHaveLength(2)
+})
+
+scenario("background_result delivers terminal Code Mode failures as tool output without hiding them", function* (s) {
+  const h = yield* backgroundResultScenario(s)
+  const running = yield* s.resume.pipe(Effect.forkChild)
+  yield* Deferred.await(h.reading)
+  yield* Deferred.succeed(h.completed, {
+    content: [{ type: "text", text: h.text }],
+    output: h.text,
+    metadata: { error: true },
+  })
+  yield* Fiber.join(running)
+  const result = yield* readBackgroundToolResult(s)
+  expect(result).toEqual({ status: "consumed", state: "error", output: h.text })
+  expect(s.requests).toHaveLength(2)
+  expect(yield* h.jobs.pendingBackground).toEqual([])
+})
+
+scenario(
+  "background_result timed-out wait leaves a later Code Mode failure reportable in the real runner",
+  function* (s) {
+    const h = yield* backgroundResultScenario(s, { timeout: 0 })
+    const notified = yield* Deferred.make<void>()
+    yield* s.bus.subscribe(SessionEvent.InboxEnqueued).pipe(
+      Stream.runForEach((event) => {
+        const item = event.data.item
+        return item.type === "synthetic" && item.payload.metadata?.jobID === h.jobID
+          ? Deferred.succeed(notified, undefined).pipe(Effect.asVoid)
+          : Effect.void
+      }),
+      Effect.forkScoped({ startImmediately: true }),
+    )
+    yield* s.resume
+    expect((yield* readBackgroundToolResult(s)).status).toBe("running")
+    expect(yield* h.jobs.pendingBackground).toHaveLength(1)
+    yield* Deferred.succeed(h.completed, {
+      content: [{ type: "text", text: "later failure" }],
+      output: "later failure",
+      metadata: { error: true },
+    })
+    yield* Deferred.await(notified)
+    const items = [...(yield* s.inbox), ...(yield* s.context)]
+    expect(
+      items.some(
+        (item) =>
+          item.type === "synthetic" &&
+          ("payload" in item ? item.payload.metadata?.state : item.metadata?.state) === "error",
+      ),
+    ).toBe(true)
+  },
+)
+
+scenario("background_result interruption while a second reader awaits its fence releases both tools", function* (s) {
+  const h = yield* backgroundResultScenario(s, { parallel: true })
+  const second = yield* Deferred.make<void>()
+  yield* s.bus.subscribe(SessionEvent.Tool.Called).pipe(
+    Stream.runForEach((event) =>
+      event.data.id === "call-background-result-second"
+        ? Deferred.succeed(second, undefined).pipe(Effect.asVoid)
+        : Effect.void,
+    ),
+    Effect.forkScoped({ startImmediately: true }),
+  )
+  const running = yield* s.resume.pipe(Effect.exit, Effect.forkChild)
+  yield* Deferred.await(h.reading)
+  yield* Deferred.await(second)
+  yield* Effect.yieldNow
+  yield* s.session.interrupt(sessionID)
+  yield* Fiber.join(running)
+  expect(yield* h.jobs.pendingBackground).toHaveLength(1)
+  expect((yield* h.jobs.get(h.jobID))?.status).toBe("running")
+  expect(s.requests).toHaveLength(1)
+})
+
+scenario("background_result failure before Tool.Success publication preserves the native completion", function* (s) {
+  const h = yield* backgroundResultScenario(s)
+  const notified = yield* Deferred.make<void>()
+  yield* s.bus.subscribe(SessionEvent.InboxEnqueued).pipe(
+    Stream.runForEach((event) => {
+      const item = event.data.item
+      return item.type === "synthetic" && item.payload.metadata?.jobID === h.jobID
+        ? Deferred.succeed(notified, undefined).pipe(Effect.asVoid)
+        : Effect.void
+    }),
+    Effect.forkScoped({ startImmediately: true }),
+  )
+  yield* s.bus.project(SessionEvent.Tool.Success, (event) =>
+    event.data.id === "call-background-result" ? Effect.die("simulated crash before Tool.Success commit") : Effect.void,
+  )
+  const running = yield* s.resume.pipe(Effect.exit, Effect.forkChild)
+  yield* Deferred.await(h.reading)
+  yield* Deferred.succeed(h.completed, { content: [{ type: "text", text: h.text }], output: h.text })
+  yield* Fiber.join(running)
+  yield* Deferred.await(notified)
+  const items = [...(yield* s.inbox), ...(yield* s.context)]
+  expect(
+    items.some(
+      (item) =>
+        item.type === "synthetic" &&
+        ("payload" in item ? item.payload.metadata?.jobID : item.metadata?.jobID) === h.jobID,
+    ),
+  ).toBe(true)
+})
 
 // Nominal retry gaps: exponential from 2s capped at 10s, for 10 retries.
 const RETRY_GAPS = [2_000, 4_000, 8_000, ...Array<number>(7).fill(10_000)]

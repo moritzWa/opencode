@@ -18,6 +18,7 @@ import { ToolOutput } from "../../tool-output.js"
 import { QuestionTool } from "../../tool/plugin/question.js"
 import { StepFailedError } from "../error.js"
 import { SessionEvent } from "../event.js"
+import { BackgroundNotification } from "../background-notification.js"
 import { SessionMessage } from "../message.js"
 import { SessionModelRequest } from "../model-request.js"
 import { SessionSchema } from "../schema.js"
@@ -161,16 +162,26 @@ export const make = Effect.gen(function* () {
           toolRuns.push({
             call: event,
             cancel,
-            fiber: yield* Effect.uninterruptibleMask((restore) =>
-              restore(executeTool(event, cancel)).pipe(
-                Effect.flatMap(toolOutput.truncate),
-                Effect.flatMap((outcome) => publisher.toolExecution(event.id, event.name, outcome)),
-                Effect.catchTag("Tool.Error", (error) =>
-                  publisher.failTool(event.id, toSessionError(error), error.metadata).pipe(Effect.asVoid),
+            fiber: yield* BackgroundNotification.guard(
+              input.sessionID,
+              event,
+              Effect.uninterruptibleMask((restore) =>
+                restore(executeTool(event, cancel)).pipe(
+                  Effect.flatMap(toolOutput.truncate),
+                  Effect.flatMap((outcome) => publisher.toolExecution(event.id, event.name, outcome)),
+                  Effect.catchTag("Tool.Error", (error) =>
+                    publisher.failTool(event.id, toSessionError(error), error.metadata).pipe(Effect.asVoid),
+                  ),
                 ),
-                Effect.ensuring(Effect.sync(() => { activity.tools-- })),
               ),
-            ).pipe(Effect.forkScoped),
+            ).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  activity.tools--
+                }),
+              ),
+              Effect.forkScoped,
+            ),
           })
         }),
       ),

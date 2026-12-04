@@ -8,6 +8,7 @@ import { ShellDurable } from "./durable.js"
 import { ShellResult } from "./result.js"
 import { ToolOutput } from "../tool-output.js"
 import type { Session } from "../session.js"
+import { BackgroundNotification } from "../session/background-notification.js"
 
 /** Adopt commands the pre-daemon fork left running. New commands always use upstream's daemon. */
 export const recover = Effect.fn("LegacyShellRecovery.recover")(function* (
@@ -60,7 +61,7 @@ export const recover = Effect.fn("LegacyShellRecovery.recover")(function* (
         ShellResult.notice(output),
         output.truncated ? `[output truncated; full output saved to ${entry.file}]` : undefined,
       ].filter(Boolean).join("\n\n")
-      yield* notices.synthetic({
+      const report = notices.synthetic({
         ...(info.notificationID ? { id: info.notificationID } : {}),
         sessionID: recovery.sessionID,
         description: recovery.command,
@@ -73,7 +74,12 @@ export const recover = Effect.fn("LegacyShellRecovery.recover")(function* (
           ...(info.status === "completed" ? { output } : {}),
         }),
       }).pipe(Effect.catchTag("Session.NotFoundError", () => Effect.void), Effect.orDie)
-      if (info.notificationID) yield* jobs.completeBackground(info.notificationID)
+      if (!info.notificationID) return yield* report
+      yield* BackgroundNotification.deliver(
+        jobs,
+        info.notificationID,
+        report.pipe(Effect.andThen(jobs.completeBackground(info.notificationID))),
+      )
     })),
     Effect.forkIn(scope),
   )
