@@ -1618,7 +1618,7 @@ describe("ShellTool", () => {
           expect(result.metadata).not.toHaveProperty("timeout")
           expect(result.content?.[0]).toEqual({
             type: "text",
-            text: `Command moved to the background (shell ID: ${id}).\nPID: ${info.pid}\nOutput is streaming to: ${info.file}\n\nThe command did not finish within its timeout of 0.01 seconds and was moved to the background. Do not start another copy while it is running.`,
+            text: `Command moved to the background (shell ID: ${id}).\nPID: ${info.pid}\nOutput is streaming to: ${info.file}\nFor the final result now, use background_result with jobID ${id}. It waits natively and consumes the terminal result without a duplicate completion notice. A partial file read does not consume it.\n\nThe command did not finish within its timeout of 0.01 seconds and was moved to the background. Do not start another copy while it is running.`,
           })
           expect(info.status).toBe("running")
           expect((yield* shell.list()).map((item) => item.id)).toEqual([id])
@@ -2135,11 +2135,11 @@ describe("ShellTool", () => {
           expect(settled.content).toEqual([
             {
               type: "text",
-              text: `Command moved to the background (shell ID: ${shellID}).\nPID: ${info.pid}\nOutput is streaming to: ${info.file}`,
+              text: `Command moved to the background (shell ID: ${shellID}).\nPID: ${info.pid}\nOutput is streaming to: ${info.file}\nFor the final result now, use background_result with jobID ${shellID}. It waits natively and consumes the terminal result without a duplicate completion notice. A partial file read does not consume it.`,
             },
             {
               type: "text",
-              text: "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes.",
+              text: "You will be notified automatically when the command finishes. The notification will include the command's output. If you need the final result now, use background_result with the returned shellID as jobID. It waits natively and consumes the terminal result without a duplicate completion notice; a timeout preserves later results. Otherwise do not poll, add a monitor or sleep and read the output file. A partial output-file read never consumes the final result. Keep working on anything independent, or end your response and await the automatic notification.",
             },
           ])
           expect((yield* shell.list()).map((info) => info.id)).toContain(id)
@@ -2409,11 +2409,11 @@ describe("ShellTool", () => {
           const info = yield* shell.get(id)
           expect(settled.content?.[0]).toEqual({
             type: "text",
-            text: `Command moved to the background (shell ID: ${shellID}).\nPID: ${info.pid}\nOutput is streaming to: ${info.file}`,
+            text: `Command moved to the background (shell ID: ${shellID}).\nPID: ${info.pid}\nOutput is streaming to: ${info.file}\nFor the final result now, use background_result with jobID ${shellID}. It waits natively and consumes the terminal result without a duplicate completion notice. A partial file read does not consume it.`,
           })
           expect(settled.content?.[1]).toEqual({
             type: "text",
-            text: "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes.",
+            text: "You will be notified automatically when the command finishes. The notification will include the command's output. If you need the final result now, use background_result with the returned shellID as jobID. It waits natively and consumes the terminal result without a duplicate completion notice; a timeout preserves later results. Otherwise do not poll, add a monitor or sleep and read the output file. A partial output-file read never consumes the final result. Keep working on anything independent, or end your response and await the automatic notification.",
           })
           yield* Effect.sleep(Duration.millis(100))
           expect((yield* shell.get(id)).status).toBe("running")

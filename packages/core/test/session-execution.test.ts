@@ -837,7 +837,7 @@ describe("SessionRestart background recovery", () => {
             content: [
               {
                 type: "text",
-                text: `Command moved to the background (shell ID: ${info.id}).\nPID: ${info.pid}\nOutput is streaming to: ${info.file}`,
+                text: `Command moved to the background (shell ID: ${info.id}).\nPID: ${info.pid}\nOutput is streaming to: ${info.file}\nFor the final result now, use background_result with jobID ${info.id}. It waits natively and consumes the terminal result without a duplicate completion notice. A partial file read does not consume it.`,
               },
               { type: "text", text: expect.stringContaining("You will be notified automatically") },
             ],
