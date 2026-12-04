@@ -544,7 +544,7 @@ describe("SessionExecution lifecycle", () => {
 })
 
 describe("SessionRestart background recovery", () => {
-  it.effect("keeps shell owners idle until a user prompt delivers recovered notices exactly once", () =>
+  it.effect("wakes an idle shell owner once for its lost jobs and keeps a subagent's shell idle", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const store = yield* SessionStore.Service
@@ -581,20 +581,18 @@ describe("SessionRestart background recovery", () => {
       yield* restart.resumeSuspendedSessions
       yield* Effect.forEach([parent, child], execution.awaitIdle, { discard: true })
 
-      expect(drained).toEqual([])
-      expect(yield* SessionInbox.list(database.db, parent)).toHaveLength(1)
+      // The top-level owner is woken once; the subagent's shell is its parent's business.
+      expect(drained).toEqual([parent])
+      expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
       expect(yield* SessionInbox.list(database.db, child)).toHaveLength(1)
       expect(yield* restarted.pendingBackground).toEqual([])
       yield* restart.resumeSuspendedSessions
-      expect(drained).toEqual([])
-      expect(yield* SessionInbox.list(database.db, parent)).toHaveLength(1)
+      expect(drained).toEqual([parent])
       expect(yield* SessionInbox.list(database.db, child)).toHaveLength(1)
 
-      yield* seedInbox(database, parent, ["steer"])
       yield* seedInbox(database, child, ["steer"])
-      yield* execution.wake(parent)
       yield* execution.wake(child)
-      yield* Effect.forEach([parent, child], execution.awaitIdle, { discard: true })
+      yield* execution.awaitIdle(child)
       expect(drained.toSorted()).toEqual([parent, child].toSorted())
       expect((yield* store.context(parent)).filter((message) => message.type === "synthetic")).toMatchObject([
         {
@@ -607,6 +605,12 @@ describe("SessionRestart background recovery", () => {
             shellID: "sh_background_orphan",
             state: "cancelled",
           },
+        },
+        {
+          type: "synthetic",
+          description: "Background jobs lost in restart",
+          text: expect.stringContaining("- `sleep 60`"),
+          metadata: { notice: "restart-lost-jobs" },
         },
       ])
       expect((yield* store.context(child)).filter((message) => message.type === "synthetic")).toMatchObject([
@@ -627,8 +631,64 @@ describe("SessionRestart background recovery", () => {
 
       yield* restart.resumeSuspendedSessions
       expect(drained).toHaveLength(2)
-      expect((yield* store.context(parent)).filter((message) => message.type === "synthetic")).toHaveLength(1)
+      expect((yield* store.context(parent)).filter((message) => message.type === "synthetic")).toHaveLength(2)
       expect((yield* store.context(child)).filter((message) => message.type === "synthetic")).toHaveLength(1)
+    }),
+  )
+
+  it.effect("wakes an idle owner once for all its lost shells and scripts, and not a session already resuming", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const jobs = yield* Job.Service
+      const bus = yield* Bus.Service
+      const idle = Session.ID.make("ses_lost_jobs_idle")
+      const resuming = Session.ID.make("ses_lost_jobs_resuming")
+      yield* seedSessions(database, [idle])
+      yield* seedSessions(database, [resuming], { time_suspended: Date.now() })
+      yield* seedBackground(jobs, idle, [{ id: "sh_lost_one", shellID: "sh_lost_one", command: "sleep 60" }])
+      yield* jobs.start({
+        id: "cm_lost_script",
+        type: "codemode",
+        recovery: { kind: "codemode", sessionID: idle, jobID: "cm_lost_script" },
+        run: Effect.never,
+      })
+      yield* jobs.background("cm_lost_script")
+      yield* seedBackground(jobs, resuming, [{ id: "sh_lost_two", shellID: "sh_lost_two", command: "sleep 90" }])
+
+      const drained: Session.ID[] = []
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const restarted = yield* Job.make.pipe(Effect.provideService(Scope.Scope, scope))
+      const context = yield* buildExecution(
+        scope,
+        ({ sessionID }) =>
+          Effect.sync(() => void drained.push(sessionID)).pipe(
+            Effect.andThen(SessionInbox.promote(database.db, bus, sessionID, "steer")),
+            Effect.asVoid,
+          ),
+        undefined,
+        restarted,
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+      yield* Effect.forEach([idle, resuming], execution.awaitIdle, { discard: true })
+
+      expect(drained.toSorted()).toEqual([idle, resuming].toSorted())
+      const lost = (sessionID: Session.ID) =>
+        store.context(sessionID).pipe(
+          Effect.map((messages) =>
+            messages.flatMap((message) =>
+              message.type === "synthetic" && message.metadata?.notice === "restart-lost-jobs" ? [message.text] : [],
+            ),
+          ),
+        )
+      const woken = yield* lost(idle)
+      expect(woken).toHaveLength(1)
+      expect(woken[0]).toContain("- `sleep 60`")
+      expect(woken[0]).toContain("- `Code Mode script cm_lost_script`")
+      expect(woken[0]).toContain("Start again any you still need and carry on. If none are needed, reply briefly.")
+      expect(yield* lost(resuming)).toEqual([])
     }),
   )
 
@@ -1085,7 +1145,7 @@ describe("SessionRestart background recovery", () => {
       const context = yield* buildExecution(scope, () => Effect.void, undefined, restarted)
       yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
 
-      const inbox = yield* SessionInbox.list(database.db, sessionID)
+      const inbox = yield* recoveredInbox(database, sessionID)
       expect(inbox.map((item) => (item.type === "synthetic" ? item.payload.text : undefined)).toSorted()).toEqual([
         '<background-result kind="image" id="image_done" state="completed">\nImage request finished. Saved image: /tmp/done.png (test/painter).\n</background-result>',
         '<background-result kind="image" id="image_running" state="cancelled">\nImage request for /tmp/running.png was cancelled because the server restarted.\n</background-result>',
@@ -1182,9 +1242,12 @@ describe("SessionRestart background recovery", () => {
         yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
 
         expect(yield* restarted.pendingBackground).toEqual([])
-        expect(yield* SessionInbox.list(database.db, sessionID)).toHaveLength(delivered ? 0 : 1)
+        expect(yield* recoveredInbox(database, sessionID)).toHaveLength(delivered ? 0 : 1)
         yield* SessionInbox.promote(database.db, bus, sessionID, "steer")
-        const messages = (yield* sessions.messages({ sessionID })).filter((message) => message.type !== "idle")
+        const messages = (yield* sessions.messages({ sessionID })).filter(
+          (message) =>
+            message.type !== "idle" && !(message.type === "synthetic" && message.metadata?.notice === "restart-lost-jobs"),
+        )
         expect(messages).toMatchObject([
           {
             id: background.notificationID,
@@ -2297,11 +2360,21 @@ describe.skipIf(process.platform === "win32")("durable background shells after a
 
       const { restarted, restart } = yield* restartWith(sessionID, [])
       yield* restart.resumeSuspendedSessions
-      expect(yield* SessionInbox.list(database.db, sessionID)).toHaveLength(1)
+      expect(yield* recoveredInbox(database, sessionID)).toHaveLength(1)
+      expect(yield* SessionInbox.list(database.db, sessionID)).toHaveLength(2)
       expect(yield* restarted.pendingBackground).toEqual([])
     }),
   )
 })
+
+/** The inbox without the wake-up a restart queues for background jobs it ended. */
+function recoveredInbox(database: Database.Service["Service"], sessionID: Session.ID) {
+  return SessionInbox.list(database.db, sessionID).pipe(
+    Effect.map((items) =>
+      items.filter((item) => !(item.type === "synthetic" && item.payload.metadata?.notice === "restart-lost-jobs")),
+    ),
+  )
+}
 
 function seedBackground(
   jobs: Job.Interface,

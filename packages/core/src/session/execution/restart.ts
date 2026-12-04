@@ -32,6 +32,9 @@ import { SubagentJob } from "../subagent-job.js"
 const CONTINUE_AFTER_SERVER_RESTART =
   "The server restarted while you were working. Continue from where you left off without repeating completed work."
 
+const lostJobsNotice = (jobs: ReadonlyArray<string>) =>
+  `The OpenCode server restarted and stopped these background shells and scripts you started, so you will not be notified when they finish:\n${jobs.map((job) => `- \`${job}\``).join("\n")}\n\nStart again any you still need and carry on. If none are needed, reply briefly.`
+
 const RESUME_EXHAUSTED = {
   type: "aborted",
   message: "Execution was interrupted repeatedly and will not be resumed automatically.",
@@ -50,6 +53,9 @@ export interface Options {
 const DEFAULT_MAX_ATTEMPTS = 10
 
 type Notices = Pick<Session.Interface, "synthetic">
+
+/** What each Session lost to the restart, for jobs that are not coming back. */
+type LostJobs = Map<SessionSchema.ID, string[]>
 
 export interface Interface {
   /**
@@ -186,6 +192,7 @@ export const layer = (options?: Options) =>
       const recoverToolJob = Effect.fnUntraced(function* (
         background: Job.Background,
         recovery: Exclude<Job.Recovery, { kind: "subagent" }>,
+        lost?: LostJobs,
       ) {
         const delivered = yield* sessions
           .synthetic({
@@ -221,6 +228,15 @@ export const layer = (options?: Options) =>
             ),
           )
         if (!delivered) return
+        if (lost && background.status === "running") {
+          const description =
+            recovery.kind === "shell"
+              ? recovery.command
+              : recovery.kind === "codemode"
+                ? `Code Mode script ${recovery.jobID}`
+                : `${recovery.kind} generation for ${recovery.path}`
+          lost.set(recovery.sessionID, [...(lost.get(recovery.sessionID) ?? []), description])
+        }
         yield* jobs.completeBackground(background.notificationID)
       })
 
@@ -230,6 +246,7 @@ export const layer = (options?: Options) =>
         background: Job.Background,
         recovery: Extract<Job.Recovery, { kind: "video" }>,
         notices: Notices,
+        lost: LostJobs,
       ) {
         if (background.status !== "running") return yield* recoverToolJob(background, recovery)
         const session = yield* store.get(recovery.sessionID)
@@ -245,7 +262,7 @@ export const layer = (options?: Options) =>
               Effect.catchTag("FileSystem.DirectoryNotFoundError", () => Effect.succeed(Option.none())),
             )
           : Option.none()
-        if (Option.isNone(services)) return yield* recoverToolJob(background, recovery)
+        if (Option.isNone(services)) return yield* recoverToolJob(background, recovery, lost)
         const [videos, blobs, fs, environment] = services.value
         yield* VideoGenerateTool.track({
           jobs,
@@ -281,6 +298,7 @@ export const layer = (options?: Options) =>
         recovery: Extract<Job.Recovery, { kind: "shell" }>,
         notices: Notices,
         reattached: Set<string>,
+        lost: LostJobs,
       ) {
         const shell = background.status === "running" ? yield* shellOf(recovery.sessionID) : undefined
         const info =
@@ -293,7 +311,7 @@ export const layer = (options?: Options) =>
             Effect.provideService(Job.Service, jobs),
           )
           if (legacy) return
-          return yield* recoverToolJob(background, recovery)
+          return yield* recoverToolJob(background, recovery, lost)
         }
         reattached.add(info.value.id)
         yield* ShellTool.reattach({
@@ -459,6 +477,7 @@ export const layer = (options?: Options) =>
           const suspended = new Set(
             [...(yield* store.listSuspended()), ...children].filter((sessionID) => !active.has(sessionID)),
           )
+          const resuming = new Set(suspended)
           const state = { defer: true }
           const wakes = new Set<SessionSchema.ID>()
           yield* Effect.addFinalizer(() =>
@@ -488,14 +507,15 @@ export const layer = (options?: Options) =>
           // Shell and tool outcomes first, then calls a killed server left unsettled, and only then recovered children,
           // whose first resume would otherwise fail their own unsettled shell calls.
           const reattached = new Set<string>()
+          const lost: LostJobs = new Map()
           yield* Effect.forEach(
             pending,
             Effect.fnUntraced(function* (background) {
               const recovery = background.recovery
               if (recovery.kind === "subagent" || !(yield* recoverable(background))) return
-              if (recovery.kind === "shell") return yield* recoverShellJob(background, recovery, notices, reattached)
-              if (recovery.kind === "video") return yield* recoverVideoJob(background, recovery, notices)
-              yield* recoverToolJob(background, recovery)
+              if (recovery.kind === "shell") return yield* recoverShellJob(background, recovery, notices, reattached, lost)
+              if (recovery.kind === "video") return yield* recoverVideoJob(background, recovery, notices, lost)
+              yield* recoverToolJob(background, recovery, lost)
             }),
             { discard: true },
           )
@@ -534,6 +554,33 @@ export const layer = (options?: Options) =>
               yield* execution.resume(sessionID).pipe(Effect.ignore, Effect.forkIn(scope))
             }),
             { concurrency: "unbounded", discard: true },
+          )
+
+          // A top-level Session with nothing running was left waiting for jobs this restart ended, so it gets one turn
+          // to start again what it still needs. Sessions being resumed already see the notices, and subagents report to
+          // their parent. Nothing is re-run here: the commands may not be safe to repeat.
+          yield* Effect.forEach(
+            lost,
+            Effect.fnUntraced(function* ([sessionID, jobs]) {
+              const session = yield* store.get(sessionID)
+              if (!session || session.parentID || resuming.has(sessionID) || (yield* execution.isActive(sessionID))) return
+              yield* sessions
+                .synthetic({
+                  sessionID,
+                  text: lostJobsNotice(jobs),
+                  description: "Background jobs lost in restart",
+                  metadata: { notice: "restart-lost-jobs" },
+                  resume: false,
+                })
+                .pipe(
+                  Effect.catchTags({
+                    "Session.NotFoundError": () => Effect.void,
+                    "Session.SyntheticConflictError": () => Effect.void,
+                  }),
+                )
+              wakes.add(sessionID)
+            }),
+            { discard: true },
           )
 
           // Start children only now: their settlement reports wake parents, so the parent's
