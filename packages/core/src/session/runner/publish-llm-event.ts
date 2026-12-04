@@ -9,6 +9,7 @@ import { Effect, Fiber, Iterable } from "effect"
 import { isReadonlyArrayNonEmpty } from "effect/Array"
 import { Bus } from "../../bus.js"
 import { SessionEvent } from "../event.js"
+import { BackgroundNotification } from "../background-notification.js"
 import { SessionInbox } from "../inbox.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
@@ -262,7 +263,8 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
             text: value,
             native,
           })
-          if (name === "text" && value.length > 0) yield* SessionInbox.clearTextOutput(input.sessionID, assistantMessageID)
+          if (name === "text" && value.length > 0)
+            yield* SessionInbox.clearTextOutput(input.sessionID, assistantMessageID)
         }),
       (_id, value, ordinal) =>
         Effect.gen(function* () {
@@ -599,14 +601,21 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     LiveToolMetadata.clear(assistantMessageID, id)
     const content = result.content
     if (!isReadonlyArrayNonEmpty(content)) return yield* Effect.die(new Error(`Tool execution has no content: ${id}`))
-    yield* bus.publish(SessionEvent.Tool.Success, {
+    const receipt = yield* BackgroundNotification.Current
+    const data = {
       sessionID: input.sessionID,
       assistantMessageID,
       id,
       content,
       ...(result.metadata === undefined ? {} : { metadata: result.metadata }),
       executed: tool.providerExecuted,
-    })
+    }
+    if (!receipt?.publish) {
+      yield* bus.publish(SessionEvent.Tool.Success, data)
+      return
+    }
+    yield* receipt.publish(data)
+    receipt.published = true
   })
 
   return {

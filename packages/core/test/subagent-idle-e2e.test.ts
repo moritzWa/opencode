@@ -380,7 +380,10 @@ describe("Code Mode session jobs", () => {
         state: {
           status: "completed",
           content: [
-            { type: "text", text: `Script ${job.id} is still running; its result will arrive in this session.` },
+            {
+              type: "text",
+              text: `Script ${job.id} is still running; its result will arrive in this session. If you need the final result now, use background_result with jobID ${job.id} instead of reading output files or adding a waiter. It consumes the terminal result without a duplicate completion notice; a timeout preserves later results.`,
+            },
           ],
         },
       })

@@ -6,6 +6,7 @@ import { extension } from "mime-types"
 import { Flag } from "../flag.js"
 import { Job } from "../job.js"
 import { BackgroundResult } from "../session/background-result.js"
+import { BackgroundNotification } from "../session/background-notification.js"
 import type { Session } from "../session.js"
 import type { Tool } from "../tool.js"
 import { ToolOutput } from "../tool-output.js"
@@ -78,7 +79,18 @@ export const make = Effect.fnUntraced(function* (
             const text = Exit.isFailure(exit)
               ? Cause.pretty(exit.cause)
               : exit.value.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")
-            const body = yield* truncate(text)
+            // Persist attachments before the Job settles: background_result may consume
+            // the outcome before the asynchronous synthetic-notice observer runs.
+            const files = Exit.isSuccess(exit) ? exit.value.content.filter((part) => part.type === "file") : []
+            const paths = yield* Effect.forEach(files, (file) => {
+              const prefix = `data:${file.mime};base64,`
+              if (!file.uri.startsWith(prefix)) return Effect.succeed(file.uri)
+              const ext = extension(file.mime)
+              return output
+                .save(Buffer.from(file.uri.slice(prefix.length), "base64"), ext ? `.${ext}` : "")
+                .pipe(Effect.catchDefect(() => Effect.succeed(`Could not save ${file.mime} attachment.`)))
+            })
+            const body = yield* truncate([text, ...paths].join("\n"))
             if (Exit.isFailure(exit) || exit.value.metadata?.error === true) return yield* Effect.fail(new Error(body))
             return body
           }),
@@ -104,28 +116,17 @@ export const make = Effect.fnUntraced(function* (
           const { info } = yield* jobs.wait({ id })
           // Session removal cancels the job and removes its outbox row.
           if (!info || info.status === "cancelled") return
-          // Synthetic messages carry text. Keep the script's file results accessible without putting base64 in its inbox.
-          const exit = yield* Deferred.await(result).pipe(Effect.exit)
-          const files = Exit.isSuccess(exit) ? exit.value.content.filter((part) => part.type === "file") : []
-          const paths = yield* Effect.forEach(files, (file) => {
-            const prefix = `data:${file.mime};base64,`
-            if (!file.uri.startsWith(prefix)) return Effect.succeed(file.uri)
-            const ext = extension(file.mime)
-            return output
-              .save(Buffer.from(file.uri.slice(prefix.length), "base64"), ext ? `.${ext}` : "")
-              .pipe(Effect.catchDefect(() => Effect.succeed(`Could not save ${file.mime} attachment.`)))
-          })
-          const message = notice(
-            paths.length
-              ? { ...info, output: yield* truncate([info.output ?? info.error, ...paths].join("\n")) }
-              : info,
+          const message = notice(info)
+          yield* BackgroundNotification.deliver(
+            jobs,
+            notificationID,
+            synthetic({ id: notificationID, sessionID, ...message }).pipe(
+              Effect.catchTag("Session.NotFoundError", () => Effect.void),
+              Effect.andThen(jobs.completeBackground(notificationID)),
+            ),
           )
-          yield* synthetic({ id: notificationID, sessionID, ...message }).pipe(
-            Effect.catchTag("Session.NotFoundError", () => Effect.void),
-          )
-          yield* jobs.completeBackground(notificationID)
         }).pipe(Effect.interruptible, Effect.forkIn(scope))
-        const text = `Script ${id} is still running; its result will arrive in this session.`
+        const text = `Script ${id} is still running; its result will arrive in this session. If you need the final result now, use background_result with jobID ${id} instead of reading output files or adding a waiter. It consumes the terminal result without a duplicate completion notice; a timeout preserves later results.`
         return {
           content: [{ type: "text" as const, text }],
           output: { output: text, toolCalls: [], files: [] },

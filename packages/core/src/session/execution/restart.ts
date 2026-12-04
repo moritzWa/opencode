@@ -20,6 +20,7 @@ import { ShellTool } from "../../tool/plugin/shell.js"
 import { VideoGenerateTool } from "../../tool/plugin/video-generate.js"
 import { VideoGeneration } from "../../video-generation.js"
 import { SessionEvent } from "../event.js"
+import { BackgroundNotification } from "../background-notification.js"
 import { SessionExecution } from "../execution.js"
 import { SessionHistory } from "../history.js"
 import { SessionSchema } from "../schema.js"
@@ -187,41 +188,47 @@ export const layer = (options?: Options) =>
         background: Job.Background,
         recovery: Exclude<Job.Recovery, { kind: "subagent" }>,
       ) {
-        const delivered = yield* sessions
-          .synthetic({
-            id: background.notificationID,
-            sessionID: recovery.sessionID,
-            ...restartMessage(background, recovery),
-            // Restart notices must not revive idle owners of long-lived background tools.
-            // Interrupted executions resume separately after their notices are admitted.
-            resume: false,
-          })
-          .pipe(
-            Effect.as(true),
-            // The owner may be deleted after the pending row was read; the notice is owed
-            // to nobody, so acknowledge the row instead of failing the whole sweep.
-            Effect.catchTag("Session.NotFoundError", () => Effect.succeed(true)),
-            // Retain the owner's row: the conflict proves another item already owns the ID,
-            // so deleting it would lose the notice without admitting anything.
-            Effect.catchTag("Session.SyntheticConflictError", (error) =>
-              Effect.logWarning("Failed to admit recovered tool notification due to ID conflict", {
-                notificationID: background.notificationID,
+        yield* BackgroundNotification.deliver(
+          jobs,
+          background.notificationID,
+          Effect.gen(function* () {
+            const delivered = yield* sessions
+              .synthetic({
+                id: background.notificationID,
                 sessionID: recovery.sessionID,
-                error,
-              }).pipe(Effect.as(false)),
-            ),
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause)
-                ? Effect.failCause(cause)
-                : Effect.logWarning("Unexpected failure delivering recovered tool notification", {
+                ...restartMessage(background, recovery),
+                // Restart notices must not revive idle owners of long-lived background tools.
+                // Interrupted executions resume separately after their notices are admitted.
+                resume: false,
+              })
+              .pipe(
+                Effect.as(true),
+                // The owner may be deleted after the pending row was read; the notice is owed
+                // to nobody, so acknowledge the row instead of failing the whole sweep.
+                Effect.catchTag("Session.NotFoundError", () => Effect.succeed(true)),
+                // Retain the owner's row: the conflict proves another item already owns the ID,
+                // so deleting it would lose the notice without admitting anything.
+                Effect.catchTag("Session.SyntheticConflictError", (error) =>
+                  Effect.logWarning("Failed to admit recovered tool notification due to ID conflict", {
                     notificationID: background.notificationID,
                     sessionID: recovery.sessionID,
-                    cause,
+                    error,
                   }).pipe(Effect.as(false)),
-            ),
-          )
-        if (!delivered) return
-        yield* jobs.completeBackground(background.notificationID)
+                ),
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause)
+                    ? Effect.failCause(cause)
+                    : Effect.logWarning("Unexpected failure delivering recovered tool notification", {
+                        notificationID: background.notificationID,
+                        sessionID: recovery.sessionID,
+                        cause,
+                      }).pipe(Effect.as(false)),
+                ),
+              )
+            if (!delivered) return
+            yield* jobs.completeBackground(background.notificationID)
+          }),
+        )
       })
 
       // The video service keeps polling a running video itself, here or in another server, so the tool's wait, copy and

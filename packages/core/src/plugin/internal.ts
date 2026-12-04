@@ -41,6 +41,7 @@ import { VideoGeneration } from "../video-generation.js"
 import { Worktree } from "../worktree.js"
 import { WorktreeStrategies } from "../worktree/strategies.js"
 import { Bus } from "../bus.js"
+import { Database } from "../database/database.js"
 import { Environment } from "../environment/index.js"
 import { FileAccess } from "../file-access.js"
 import { FileMutation } from "../file-mutation.js"
@@ -71,6 +72,7 @@ import { Automation } from "../automation.js"
 import { Session } from "../session.js"
 import { SessionCompaction } from "../session/compaction.js"
 import { SessionInstructions } from "../session/instructions.js"
+import { SessionInbox } from "../session/inbox.js"
 import { SessionSearch } from "../session/search.js"
 import { SessionSearchBuild } from "../session/search-build.js"
 import { SubagentJob } from "../session/subagent-job.js"
@@ -96,6 +98,7 @@ import { ReadTool } from "../tool/plugin/read.js"
 import { ArtifactTools } from "../tool/plugin/artifact.js"
 import { AutomationTools } from "../tool/plugin/automation.js"
 import { SessionInterruptTool } from "../tool/plugin/session-interrupt.js"
+import { BackgroundResultTool } from "../tool/plugin/background-result.js"
 import { SessionSearchTools } from "../tool/plugin/session-search.js"
 import { ShellTool } from "../tool/plugin/shell.js"
 import { SkillTool } from "../tool/plugin/skill.js"
@@ -144,6 +147,7 @@ const services = [
   Config.Service,
   Credential.Service,
   Bus.Service,
+  Database.Service,
   Environment.Service,
   FileAccess.Service,
   FileMutation.Service,
@@ -176,6 +180,7 @@ const services = [
   Session.Service,
   SessionCompaction.Service,
   SessionInstructions.Service,
+  SessionInbox.Service,
   SessionSearch.Service,
   SessionSearchBuild.Service,
   SubagentJob.Service,
@@ -208,6 +213,7 @@ export const requirements = LayerNode.group([
   Config.node,
   Credential.node,
   Bus.node,
+  Database.node,
   Environment.node,
   FileAccess.node,
   FileMutation.node,
@@ -242,6 +248,7 @@ export const requirements = LayerNode.group([
   Session.node,
   SessionCompaction.node,
   SessionInstructions.node,
+  SessionInbox.node,
   SessionSearch.node,
   SessionSearchBuild.node,
   SubagentJob.node,
@@ -300,6 +307,7 @@ const pre = [
   SessionInterruptTool.Plugin,
   SessionSearchTools.Plugin,
   ShellTool.Plugin,
+  BackgroundResultTool.Plugin,
   SkillTool.Plugin,
   SubagentTool.Plugin,
   TodoTool.Plugin,

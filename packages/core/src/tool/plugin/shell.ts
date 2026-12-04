@@ -17,6 +17,7 @@ import { FileAccess } from "../../file-access.js"
 import { Permission } from "../../permission.js"
 import { NonNegativeInt } from "../../schema.js"
 import { Session } from "../../session.js"
+import { BackgroundNotification } from "../../session/background-notification.js"
 import { SessionMessage } from "../../session/message.js"
 import { SessionSchema } from "../../session/schema.js"
 import { Shell } from "../../shell.js"
@@ -32,7 +33,7 @@ const CODE_MODE_TIMEOUT_MS = 10 * 60 * 1_000
 const INTERRUPT_WAIT = "500 millis"
 
 const BACKGROUND_INSTRUCTION =
-  "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes."
+  "You will be notified automatically when the command finishes. The notification will include the command's output. If you need the final result now, use background_result with the returned shellID as jobID. It waits natively and consumes the terminal result without a duplicate completion notice; a timeout preserves later results. Otherwise do not poll, add a monitor or sleep and read the output file. A partial output-file read never consumes the final result. Keep working on anything independent, or end your response and await the automatic notification."
 const OS =
   process.platform === "darwin"
     ? "macOS"
@@ -144,6 +145,7 @@ const backgroundText = (info: ShellSchema.Info, timeout?: number) =>
     `Command moved to the background (shell ID: ${info.id}).`,
     ...(info.pid === undefined ? [] : [`PID: ${info.pid}`]),
     `Output is streaming to: ${info.file}`,
+    `For the final result now, use background_result with jobID ${info.id}. It waits natively and consumes the terminal result without a duplicate completion notice. A partial file read does not consume it.`,
     ...(timeout === undefined
       ? []
       : [
@@ -179,7 +181,7 @@ const notify = Effect.fnUntraced(function* (
   const output = info.status === "completed" ? yield* Deferred.await(input.settled) : undefined
   const text = output ? (info.output ?? "") : info.status === "error" ? (info.error ?? "Command failed") : "Cancelled"
   // A session deleted while its command ran has no one left to tell.
-  yield* sessions
+  const report = sessions
     .synthetic({
       ...(info.notificationID ? { id: info.notificationID } : {}),
       sessionID: input.sessionID,
@@ -194,7 +196,12 @@ const notify = Effect.fnUntraced(function* (
       }),
     })
     .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.void))
-  if (info.notificationID) yield* jobs.completeBackground(info.notificationID)
+  if (!info.notificationID) return yield* report
+  yield* BackgroundNotification.deliver(
+    jobs,
+    info.notificationID,
+    report.pipe(Effect.andThen(jobs.completeBackground(info.notificationID))),
+  )
 })
 
 // Waits for the command to end and reads what it printed.
