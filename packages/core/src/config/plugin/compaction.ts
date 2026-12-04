@@ -16,6 +16,15 @@ export const Plugin = define({
       for (const entry of loaded.entries) {
         if (entry.type !== "document" || !entry.info.compaction) continue
         editor.configure({
+          ...(entry.info.compaction.fallbackModels === undefined
+            ? {}
+            : {
+                fallbackModels: entry.info.compaction.fallbackModels.map((model) => ({
+                  providerID: model.providerID,
+                  id: model.model,
+                  ...(model.variant === undefined ? {} : { variant: model.variant }),
+                })),
+              }),
           ...(entry.info.compaction.auto === undefined ? {} : { auto: entry.info.compaction.auto }),
           ...(entry.info.compaction.background === undefined ? {} : { background: entry.info.compaction.background }),
           ...(entry.info.compaction.buffer === undefined ? {} : { buffer: entry.info.compaction.buffer }),

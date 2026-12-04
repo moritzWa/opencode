@@ -2,6 +2,7 @@ export * as ConfigCompaction from "./compaction.js"
 
 import { Schema } from "effect"
 import { NonNegativeInt, optional } from "../schema.js"
+import { ConfigModel } from "./model.js"
 
 export class Keep extends Schema.Class<Keep>("Config.Compaction.Keep")({
   tokens: NonNegativeInt.pipe(optional),
@@ -15,6 +16,9 @@ export type Percent = typeof Percent.Type
 
 export class Info extends Schema.Class<Info>("Config.Compaction")({
   auto: Schema.Boolean.pipe(optional),
+  fallbackModels: Schema.Array(ConfigModel.Selection).pipe(optional).annotate({
+    description: "Summary models tried in order after the compaction agent's model fails, before the session's model.",
+  }),
   background: Schema.Boolean.pipe(optional).annotate({
     description:
       "Write the summary in the background as the session nears automatic compaction, so it does not wait for one (default: true). A summary that is never used still costs tokens.",

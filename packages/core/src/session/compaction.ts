@@ -41,6 +41,7 @@ import { SessionUsage } from "./usage.js"
 
 export type Settings = {
   auto: boolean
+  fallbackModels?: readonly Model.Ref[]
   /** Room kept free below the model's limits before compacting: a share such as "20%", or tokens. Unset keeps 15%, and at least 16k, free. */
   buffer?: number | string
   /** Tokens of recent conversation kept verbatim beside the summary. */
@@ -266,6 +267,18 @@ export const layer = Layer.effect(
     const scope = yield* Scope.Scope
     const precomputed = new Map<SessionContext.Loaded["session"]["id"], Precomputed>()
     const futileCompactions = new Map<SessionContext.Loaded["session"]["id"], number>()
+    const cooling = new Map<string, number>()
+    const modelKey = (model: Model.Ref) => `${model.providerID}/${model.id}#${model.variant ?? ""}`
+    const cool = (model: Model.Ref, failure: Failure, now: number) => {
+      if (!("error" in failure)) return
+      if (
+        !["provider.rate-limit", "provider.quota", "provider.auth", "provider.chatgpt-limit"].includes(
+          failure.error.type,
+        )
+      )
+        return
+      cooling.set(modelKey(model), now + Math.max(30 * 60_000, failure.error.retryAfterMs ?? 0))
+    }
 
     const state = State.create<Settings, Editor>({
       name: "session-compaction",
@@ -284,15 +297,23 @@ export const layer = Layer.effect(
       native: boolean,
     ) {
       const agent = native ? undefined : yield* agents.get(Agent.ID.make("compaction"))
-      const model =
-        (agent?.model &&
-          (yield* models
-            .resolve({ ...context.session, model: agent.model }, catalog.available, {
-              kind: "compaction",
-              agent: agent.id,
-            })
-            .pipe(Effect.orElseSucceed(() => undefined)))) ??
-        context.model
+      const preferred = native
+        ? []
+        : [agent?.model, ...(state.get().fallbackModels ?? [])].filter((ref) => ref !== undefined)
+      const now = yield* Clock.currentTimeMillis
+      let model = context.model
+      for (const ref of preferred) {
+        if ((cooling.get(modelKey(ref)) ?? 0) > now) continue
+        const selected = yield* models
+          .resolve({ ...context.session, model: ref }, catalog.available, {
+            kind: "compaction",
+            agent: Agent.ID.make("compaction"),
+          })
+          .pipe(Effect.orElseSucceed(() => undefined))
+        if (!selected || modelKey(selected.ref) !== modelKey(ref)) continue
+        model = selected
+        break
+      }
       const ceiling = calculateCeiling(model.limit, buffer)
       // An unknown window never triggers auto compaction, but the compaction request still needs a size to aim for.
       const cap = Number.isFinite(ceiling)
@@ -356,23 +377,62 @@ export const layer = Layer.effect(
         Effect.raceFirst(SessionWatchdog.watch(activity)),
         Effect.provideService(CompactionActivity, activity),
         Effect.map((result) => ({ trigger: selected, result })),
-        Effect.catch((failure) => {
-          if (selected === trigger || native || ("error" in failure && failure.error.type === "compaction.unavailable"))
-            return Effect.fail(failure)
-          const ceiling = calculateCeiling(context.model.limit, settings.buffer)
-          const cap = Number.isFinite(ceiling)
-            ? ceiling
-            : calculateCeiling({ ...context.model.limit, context: UNKNOWN_WINDOW }, settings.buffer)
-          const fallbackBudget =
-            trigger.reason === "overflow"
-              ? Math.min(cap, Math.floor(total(trigger.estimate ?? estimatePrompt(context)) * SHRINK_STEPS[0]))
-              : cap
-          return summarize(trigger, fallbackBudget, settings.keep).pipe(
-            Effect.raceFirst(SessionWatchdog.watch(activity)),
-            Effect.provideService(CompactionActivity, activity),
-            Effect.map((result) => ({ trigger, result })),
-          )
-        }),
+        Effect.catch((initial) =>
+          Effect.gen(function* () {
+            if ("error" in initial && initial.error.type === "compaction.unavailable")
+              return yield* Effect.fail(initial)
+            let failure = initial
+            cool(
+              selected.context.model.ref,
+              failure instanceof AIError ? { error: toSessionError(failure) } : failure,
+              yield* Clock.currentTimeMillis,
+            )
+            const agent = native ? yield* agents.get(Agent.ID.make("compaction")) : undefined
+            const tried = new Set([modelKey(selected.context.model.ref)])
+            const candidates = [agent?.model, ...(settings.fallbackModels ?? []), context.model.ref]
+            for (const ref of candidates) {
+              if (
+                !ref ||
+                tried.has(modelKey(ref)) ||
+                (cooling.get(modelKey(ref)) ?? 0) > (yield* Clock.currentTimeMillis)
+              )
+                continue
+              tried.add(modelKey(ref))
+              const model =
+                modelKey(ref) === modelKey(context.model.ref)
+                  ? context.model
+                  : yield* models
+                      .resolve({ ...context.session, model: ref }, catalog.available, {
+                        kind: "compaction",
+                        agent: Agent.ID.make("compaction"),
+                      })
+                      .pipe(Effect.orElseSucceed(() => undefined))
+              if (!model || modelKey(model.ref) !== modelKey(ref)) continue
+              const fallback = { ...trigger, context: { ...context, model } }
+              const ceiling = calculateCeiling(model.limit, settings.buffer)
+              const cap = Number.isFinite(ceiling)
+                ? ceiling
+                : calculateCeiling({ ...model.limit, context: UNKNOWN_WINDOW }, settings.buffer)
+              const budget =
+                trigger.reason === "overflow"
+                  ? Math.min(cap, Math.floor(total(trigger.estimate ?? estimatePrompt(context)) * SHRINK_STEPS[0]))
+                  : cap
+              const attempt = yield* summarize(fallback, budget, settings.keep).pipe(
+                Effect.raceFirst(SessionWatchdog.watch(activity)),
+                Effect.provideService(CompactionActivity, activity),
+                Effect.result,
+              )
+              if (Result.isSuccess(attempt)) return { trigger: fallback, result: attempt.success }
+              failure = attempt.failure
+              cool(
+                ref,
+                failure instanceof AIError ? { error: toSessionError(failure) } : failure,
+                yield* Clock.currentTimeMillis,
+              )
+            }
+            return yield* Effect.fail(failure)
+          }),
+        ),
         Effect.mapError((failure) => (failure instanceof AIError ? { error: toSessionError(failure) } : failure)),
         Effect.matchEffect({
           onSuccess: (result) => publish(result.trigger, result.result),

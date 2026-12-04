@@ -5,6 +5,15 @@ import { Info } from "@opencode/schema/config"
 
 const options = { errors: "all", onExcessProperty: "ignore" } as const
 
+test("compaction fallback models survive normalization and decode in order", () => {
+  expect(
+    decoded({ compaction: { fallbackModels: ["openai/gpt-6.2-sol", "openai/gpt-6-luna"] } }).compaction?.fallbackModels,
+  ).toMatchObject([
+    { providerID: "openai", model: "gpt-6.2-sol" },
+    { providerID: "openai", model: "gpt-6-luna" },
+  ])
+})
+
 function normalized(input: unknown) {
   const result = ConfigNormalize.normalize(input)
   expect(result.type).toBe("normalized")
