@@ -37,6 +37,8 @@ import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import { daemonShells } from "./fixture/shell-daemon"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, LayerMap, Logger, Schedule, Scope, Stream } from "effect"
+import { SqlClient } from "effect/sql"
+import { sqliteLayer } from "@opencode/core/database/sqlite.bun"
 import { eq } from "drizzle-orm"
 import fs from "node:fs/promises"
 import path from "node:path"
@@ -140,6 +142,137 @@ describe("SessionExecution lifecycle", () => {
       expect(yield* attempts(database, exhausted)).toBe(0)
     }),
   )
+
+  describe("storage failure while recording the terminal", () => {
+    const quick = { intervalMillis: 5, timeoutMillis: 10_000 }
+
+    it.live("keeps the Session owned and records the terminal once storage works again", () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const sessionID = Session.ID.make("ses_terminal_storage_retry")
+        yield* seedSessions(database, [sessionID])
+        const control = { failure: (yield* fullDiskError()) as unknown, attempts: 0 }
+        const failed = yield* Deferred.make<void>()
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const context = yield* buildExecution(
+          scope,
+          // The turn itself died of the full disk: the terminal that records it is a failure.
+          () => Effect.die(control.failure),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { bus: refusingTerminals(yield* Bus.Service, control, failed), retry: quick },
+        )
+        const execution = Context.get(context, SessionExecution.Service)
+        const running = yield* execution.resume(sessionID).pipe(Effect.forkIn(scope))
+        yield* Deferred.await(failed)
+        yield* Effect.sleep("60 millis")
+
+        // Still failing: the Session stays owned and claimed instead of silently dropping out of the active set.
+        expect(control.attempts).toBeGreaterThan(1)
+        expect(yield* execution.isActive(sessionID)).toBe(true)
+        expect((yield* claims(database))[sessionID]).toBe(true)
+        expect(yield* outcome(database, sessionID)).toBeNull()
+
+        control.failure = undefined
+        yield* Fiber.await(running)
+        expect(yield* execution.isActive(sessionID)).toBe(false)
+        expect(yield* outcome(database, sessionID)).toBe("failed")
+        expect((yield* claims(database))[sessionID]).toBe(false)
+      }),
+    )
+
+    it.live("records the terminal exactly once", () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const bus = yield* Bus.Service
+        const sessionID = Session.ID.make("ses_terminal_storage_once")
+        yield* seedSessions(database, [sessionID])
+        const control = { failure: (yield* fullDiskError()) as unknown, attempts: 0, committed: new Array<string>() }
+        const failed = yield* Deferred.make<void>()
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const context = yield* buildExecution(scope, () => Effect.void, undefined, undefined, undefined, undefined, {
+          bus: refusingTerminals(bus, control, failed),
+          retry: quick,
+        })
+        const execution = Context.get(context, SessionExecution.Service)
+        const running = yield* execution.resume(sessionID).pipe(Effect.forkIn(scope))
+        yield* Deferred.await(failed)
+        control.failure = undefined
+        yield* Fiber.await(running)
+        yield* Effect.sleep("30 millis")
+        expect(control.committed).toEqual(["session.execution.succeeded"])
+        expect(yield* outcome(database, sessionID)).toBe("succeeded")
+      }),
+    )
+
+    it.live("does not retry a failure that is not storage", () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const sessionID = Session.ID.make("ses_terminal_storage_defect")
+        yield* seedSessions(database, [sessionID])
+        const control = { failure: new Error("not storage") as unknown, attempts: 0 }
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const context = yield* buildExecution(scope, () => Effect.void, undefined, undefined, undefined, undefined, {
+          bus: refusingTerminals(yield* Bus.Service, control),
+          retry: quick,
+        })
+        const execution = Context.get(context, SessionExecution.Service)
+        yield* Effect.exit(execution.resume(sessionID))
+        yield* execution.awaitIdle(sessionID)
+        expect(control.attempts).toBe(1)
+        expect(yield* execution.isActive(sessionID)).toBe(false)
+      }),
+    )
+
+    it.live("gives up once the retry budget is spent and keeps the claim for the next start", () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const sessionID = Session.ID.make("ses_terminal_storage_giveup")
+        yield* seedSessions(database, [sessionID])
+        const control = { failure: (yield* fullDiskError()) as unknown, attempts: 0 }
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const context = yield* buildExecution(scope, () => Effect.void, undefined, undefined, undefined, undefined, {
+          bus: refusingTerminals(yield* Bus.Service, control),
+          retry: { intervalMillis: 5, timeoutMillis: 80 },
+        })
+        const execution = Context.get(context, SessionExecution.Service)
+        yield* Effect.exit(execution.resume(sessionID))
+        yield* execution.awaitIdle(sessionID)
+        expect(control.attempts).toBeGreaterThan(2)
+        expect(yield* execution.isActive(sessionID)).toBe(false)
+        expect(yield* outcome(database, sessionID)).toBeNull()
+        expect((yield* claims(database))[sessionID]).toBe(true)
+      }),
+    )
+
+    it.live("stops waiting when the server closes, leaving the claim for the next start", () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const sessionID = Session.ID.make("ses_terminal_storage_closing")
+        yield* seedSessions(database, [sessionID])
+        const control = { failure: (yield* fullDiskError()) as unknown, attempts: 0 }
+        const failed = yield* Deferred.make<void>()
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const context = yield* buildExecution(scope, () => Effect.void, undefined, undefined, undefined, undefined, {
+          bus: refusingTerminals(yield* Bus.Service, control, failed),
+          retry: { intervalMillis: 60_000, timeoutMillis: 3_600_000 },
+        })
+        const execution = Context.get(context, SessionExecution.Service)
+        yield* execution.resume(sessionID).pipe(Effect.forkIn(scope))
+        yield* Deferred.await(failed)
+        const closed = yield* Scope.close(scope, Exit.void).pipe(Effect.timeoutOption("5 seconds"))
+        expect(closed._tag).toBe("Some")
+        expect((yield* claims(database))[sessionID]).toBe(true)
+      }),
+    )
+  })
 
   it.effect("claims at execution start, releases on completion, and preserves through teardown", () =>
     Effect.gen(function* () {
@@ -2381,6 +2514,56 @@ function seedSessions(
   })
 }
 
+/** A real SQLITE_FULL failure, produced the way a full disk produces it: a write the database has no room for. */
+function fullDiskError() {
+  return Effect.gen(function* () {
+    const client = yield* SqlClient.SqlClient
+    yield* client`CREATE TABLE probe (value TEXT)`
+    yield* client`PRAGMA max_page_count = 1`
+    return yield* client`INSERT INTO probe VALUES (${"x".repeat(60_000)})`.pipe(Effect.flip)
+  }).pipe(Effect.provide(sqliteLayer({ filename: ":memory:" })))
+}
+
+/** A bus whose terminal publications die with `failure` while it is set, counting each attempt. */
+function refusingTerminals(
+  bus: Bus.Interface,
+  control: { failure: unknown; attempts: number; committed?: string[] },
+  failed?: Deferred.Deferred<void>,
+): Bus.Interface {
+  const terminals = new Set<string>([
+    SessionEvent.Execution.Succeeded.type,
+    SessionEvent.Execution.Failed.type,
+    SessionEvent.Execution.Interrupted.type,
+  ])
+  // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
+  const publish = ((definition, data, options) =>
+    terminals.has(definition.type)
+      ? Effect.suspend(() => {
+          control.attempts++
+          if (control.failure === undefined)
+            return bus
+              .publish(definition, data, options)
+              .pipe(Effect.tap(() => Effect.sync(() => void control.committed?.push(definition.type))))
+          const failure = control.failure
+          if (failed) Deferred.doneUnsafe(failed, Exit.void)
+          return Effect.die(failure)
+        })
+      : bus.publish(definition, data, options)) as Bus.Interface["publish"]
+  return { ...bus, publish }
+}
+
+function outcome(database: Database.Service["Service"], sessionID: Session.ID) {
+  return database.db
+    .select({ outcome: SessionTable.idle_outcome })
+    .from(SessionTable)
+    .where(eq(SessionTable.id, sessionID))
+    .get()
+    .pipe(
+      Effect.orDie,
+      Effect.map((row) => row?.outcome ?? null),
+    )
+}
+
 function claims(database: Database.Service["Service"]) {
   return database.db
     .select({ id: SessionTable.id, claimed: SessionTable.time_suspended })
@@ -2413,6 +2596,7 @@ function buildExecution(
   shell?: Shell.Interface,
   // Extra Location services, such as those a recovered video job continues with.
   extra?: Layer.Layer<never>,
+  overrides?: { readonly bus?: Bus.Interface; readonly retry?: SessionExecution.StorageRetryPolicy },
 ) {
   return Effect.gen(function* () {
     const database = yield* Database.Service
@@ -2458,8 +2642,9 @@ function buildExecution(
       SessionRestart.layer(options).pipe(
         Layer.provideMerge(sessionLayer),
         Layer.provideMerge(Layer.fresh(SessionExecution.layer)),
+        Layer.provide(overrides?.retry ? Layer.succeed(SessionExecution.StorageRetry, overrides.retry) : Layer.empty),
         Layer.provide(Layer.succeed(Database.Service, database)),
-        Layer.provide(Layer.succeed(Bus.Service, bus)),
+        Layer.provide(Layer.succeed(Bus.Service, overrides?.bus ?? bus)),
         Layer.provide(Layer.succeed(SessionStore.Service, store)),
         Layer.provide(Layer.succeed(Job.Service, jobs)),
         Layer.provide(Layer.succeed(Global.Service, global)),

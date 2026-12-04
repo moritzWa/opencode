@@ -1,9 +1,10 @@
 export * as SessionExecution from "./execution.js"
 
-import { Cause, Context, Effect, Exit, Layer } from "effect"
+import { Cause, Clock, Context, Effect, Exit, Layer } from "effect"
 import { Bus } from "../bus.js"
 import { CodeModeJob } from "../codemode/job.js"
 import { Database } from "../database/database.js"
+import { StorageFailure } from "../database/storage-failure.js"
 import { Job } from "../job.js"
 import { Instance } from "../instance/service.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -47,6 +48,24 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Se
 
 type InterruptReason = "user" | "shutdown"
 
+export interface StorageRetryPolicy {
+  /** Pause between attempts to record a terminal while storage keeps failing. */
+  readonly intervalMillis: number
+  /** How long to keep trying before giving up loudly. */
+  readonly timeoutMillis: number
+}
+
+/**
+ * A turn that ends while storage is failing (a full disk, a locked database) has its terminal event retried instead of
+ * dropped, so the Session still leaves busy and clients still hear how the turn ended once storage works again.
+ */
+export const StorageRetry = Context.Reference<StorageRetryPolicy>("@opencode/SessionExecution/StorageRetry", {
+  defaultValue: () => ({ intervalMillis: 5_000, timeoutMillis: 30 * 60_000 }),
+})
+
+// Waiting happens inside the settled hook, which cannot be interrupted, so a closing server is polled for instead.
+const CLOSING_POLL_MILLIS = 250
+
 export function terminal(exit: Exit.Exit<void, SessionRunner.RunError>, reason?: InterruptReason) {
   if (Exit.isSuccess(exit)) return { type: "succeeded" as const }
   if (Cause.hasInterrupts(exit.cause)) return { type: "interrupted" as const, reason: reason ?? "shutdown" }
@@ -64,6 +83,54 @@ export const layer = Layer.effect(
     const inbox = yield* SessionInbox.Service
     const scope = yield* Effect.scope
     const db = (yield* Database.Service).db
+    const storageRetry = yield* StorageRetry
+    let closing = false
+    // Retries a lifecycle write that failed because storage did, until it commits, a defect other than storage
+    // fails it, the budget runs out or the server closes. A closing server keeps the write-ahead claim, so the next
+    // start resumes the turn instead.
+    const retryStorage = (sessionID: SessionSchema.ID, effect: Effect.Effect<unknown>): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        const began = yield* Clock.currentTimeMillis
+        let attempts = 0
+        while (true) {
+          const exit = yield* Effect.exit(effect)
+          if (Exit.isSuccess(exit)) {
+            if (attempts > 0)
+              yield* Effect.logWarning("Session execution lifecycle recorded after storage recovered").pipe(
+                Effect.annotateLogs({ sessionID, attempts }),
+              )
+            return
+          }
+          if (Cause.hasInterruptsOnly(exit.cause) || !StorageFailure.transient(exit.cause)) {
+            return yield* Effect.failCause(exit.cause)
+          }
+          attempts++
+          const waited = (yield* Clock.currentTimeMillis) - began
+          if (closing || waited >= storageRetry.timeoutMillis) {
+            yield* Effect.logError("Giving up recording Session execution lifecycle: storage keeps failing").pipe(
+              Effect.annotateLogs({ sessionID, attempts, waitedMillis: waited, closing }),
+            )
+            return yield* Effect.failCause(exit.cause)
+          }
+          if (attempts === 1 || attempts % 12 === 0) {
+            yield* Effect.logWarning("Storage failed while recording Session execution lifecycle; retrying").pipe(
+              Effect.annotateLogs({
+                sessionID,
+                attempts,
+                waitedMillis: waited,
+                message: StorageFailure.message(exit.cause),
+              }),
+            )
+          }
+          for (
+            let slept = 0;
+            slept < storageRetry.intervalMillis && !closing;
+            slept += Math.min(CLOSING_POLL_MILLIS, storageRetry.intervalMillis)
+          ) {
+            yield* Effect.sleep(Math.min(CLOSING_POLL_MILLIS, storageRetry.intervalMillis))
+          }
+        }
+      })
     const reportLifecycle = <A>(sessionID: SessionSchema.ID, effect: Effect.Effect<A>) =>
       effect.pipe(
         Effect.tapCause((cause) =>
@@ -166,8 +233,10 @@ export const layer = Layer.effect(
             }
             // Claim the Job generation before cancelling it so the settlement commit owns its outbox row.
             const settlement = yield* subagentReport.prepare(sessionID, outcome)
-            if (outcome.type === "interrupted") yield* jobs.cancel(sessionID)
-            yield* publishTerminal(bus, sessionID, outcome, settlement.commit)
+            if (outcome.type === "interrupted") yield* retryStorage(sessionID, jobs.cancel(sessionID))
+            // Until this commits the Session stays owned by this process: it is still busy in the database, and a
+            // new turn must not start (and record Started) ahead of the terminal of the one that just ended.
+            yield* retryStorage(sessionID, publishTerminal(bus, sessionID, outcome, settlement.commit))
             // Post-commit delivery is best effort: a retained outbox marker is recovered on the
             // next restart, and a delivery defect must not fail the settled hook.
             yield* settlement.deliver.pipe(
@@ -177,6 +246,12 @@ export const layer = Layer.effect(
         ),
     })
     holder.coordinator = coordinator
+    // Added after the coordinator so it runs first on close: the execution fibers wait for retries to stop.
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        closing = true
+      }),
+    )
 
     interruption = coordinator.interruption
     return Service.of({

@@ -47,6 +47,27 @@ it.live("a full database is a storage failure for a statement and for a query", 
   }).pipe(Effect.provide(sqliteLayer({ filename: ":memory:" }))),
 )
 
+it.live("a full database is transient, a constraint or a bad statement is not", () =>
+  Effect.gen(function* () {
+    const client = yield* SqlClient.SqlClient
+    const db = yield* EffectDrizzleSqlite.makeWithDefaults()
+    yield* client`CREATE TABLE probe (id TEXT PRIMARY KEY, value TEXT)`
+    yield* client`INSERT INTO probe (id) VALUES ('a')`
+    const constraint = yield* client`INSERT INTO probe (id) VALUES ('a')`.pipe(Effect.flip)
+    expect(StorageFailure.transient(Cause.fail(constraint))).toBe(false)
+    const missing = yield* db.run(sql`SELECT * FROM missing`).pipe(Effect.flip)
+    expect(StorageFailure.transient(Cause.die(missing))).toBe(false)
+    expect(StorageFailure.transient(Cause.die(new Error("database or disk is full")))).toBe(false)
+    expect(StorageFailure.transient(Cause.interrupt())).toBe(false)
+
+    yield* client`PRAGMA max_page_count = 1`
+    const full = yield* client`INSERT INTO probe VALUES ('b', ${large})`.pipe(Effect.flip)
+    expect(StorageFailure.transient(Cause.fail(full))).toBe(true)
+    const query = yield* db.run(sql`INSERT INTO probe VALUES ('c', ${large})`).pipe(Effect.flip)
+    expect(StorageFailure.transient(Cause.die(query))).toBe(true)
+  }).pipe(Effect.provide(sqliteLayer({ filename: ":memory:" }))),
+)
+
 it.live("an extended result code is a storage failure by its primary code", () =>
   Effect.gen(function* () {
     const dir = yield* tmpdirScoped()

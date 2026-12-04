@@ -33,6 +33,19 @@ export function fromSqlError(error: SqlError) {
   return code === undefined ? undefined : messages.get(code & 0xff)
 }
 
+// Primary result codes that clear on their own once the other process finishes or the disk has room again:
+// SQLITE_BUSY, SQLITE_LOCKED, SQLITE_IOERR (a failed WAL write on a full disk surfaces as SQLITE_IOERR_WRITE) and
+// SQLITE_FULL. A damaged, read-only or unopenable database does not recover by waiting.
+const transientCodes = new Set([5, 6, 10, 13])
+
+/** Whether the cause is a storage failure that may pass by itself, so the write is worth retrying later. */
+export function transient(cause: Cause.Cause<unknown>) {
+  return sqlErrors(cause).some((error) => {
+    const code = resultCode(error.reason.cause)
+    return code !== undefined && transientCodes.has(code & 0xff)
+  })
+}
+
 // Result codes after which SQLite may have rolled the whole transaction back itself
 // (https://www.sqlite.org/lang_transaction.html#response_to_errors_within_a_transaction): SQLITE_FULL, SQLITE_IOERR,
 // SQLITE_BUSY, SQLITE_NOMEM and SQLITE_INTERRUPT.
