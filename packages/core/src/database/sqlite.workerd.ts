@@ -13,6 +13,9 @@ type TypeId = typeof TypeId
 // Durable Object SQLite only allowlists introspection pragmas; journal_mode,
 // synchronous, busy_timeout and cache_size all throw, and foreign keys are
 // already enforced by default (SQLITE_DEFAULT_FOREIGN_KEYS=1).
+// Bun can checkpoint the WAL from a worker thread (see WalCheckpoint).
+export const supportsWalCheckpointWorker = false
+
 export const supportsTuningPragmas = false
 
 // Durable Object SQLite rejects `PRAGMA foreign_keys`: enforcement is always

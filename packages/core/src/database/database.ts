@@ -1,7 +1,7 @@
 export * as Database from "./database.js"
 
 import { EffectDrizzleSqlite } from "./drizzle.js"
-import { sqliteLayer, supportsForeignKeyToggle, supportsTuningPragmas } from "#sqlite"
+import { sqliteLayer, supportsForeignKeyToggle, supportsTuningPragmas, supportsWalCheckpointWorker } from "#sqlite"
 import { Context, Effect, Layer, Schema, Semaphore } from "effect"
 import type { SqlClient } from "effect/sql"
 import { Global } from "@opencode/util/global"
@@ -9,6 +9,7 @@ import { closeSync, existsSync, openSync } from "node:fs"
 import { chmod } from "node:fs/promises"
 import { isAbsolute, join } from "path"
 import { DatabaseMigration } from "./migration.js"
+import { WalCheckpoint } from "./wal-checkpoint.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 
 const makeDatabase = EffectDrizzleSqlite.makeWithDefaults()
@@ -32,7 +33,7 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/st
 // cross-object I/O.
 // Only a database file the user opens imports their legacy auth.json; in-memory and injected databases belong to
 // embedders and tests, which must not pick up the user's credentials.
-const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, legacyCredentials = false) =>
+const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, legacyCredentials = false, walFile?: string) =>
   Layer.effect(
     Service,
     Effect.gen(function* () {
@@ -50,6 +51,18 @@ const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, legacyCredentia
       if (supportsForeignKeyToggle && !durableObject) yield* db.run("PRAGMA foreign_keys = ON")
       const semaphore = yield* lock
       yield* semaphore.withPermit(DatabaseMigration.apply(db, { legacyCredentials }))
+
+      if (
+        walFile !== undefined &&
+        supportsWalCheckpointWorker &&
+        !durableObject &&
+        !process.env.OPENCODE_DISABLE_WAL_WORKER
+      ) {
+        // A dead worker would let the log grow without bound, so hand checkpoints back to SQLite.
+        const resume = () => Effect.runFork(db.run("PRAGMA wal_autocheckpoint = 1000").pipe(Effect.ignore))
+        const worker = yield* Effect.option(WalCheckpoint.start(walFile, resume))
+        if (worker._tag === "Some") yield* db.run("PRAGMA wal_autocheckpoint = 0")
+      }
 
       return { db }
     }).pipe(Effect.orDie),
@@ -73,7 +86,7 @@ export function layer(options: Options = { path: ":memory:" }) {
       const provide = (filename: string) =>
         (filename === ":memory:"
           ? databaseLayer(Semaphore.make(1))
-          : databaseLayer(Effect.succeed(lockFor(filename)), true)
+          : databaseLayer(Effect.succeed(lockFor(filename)), true, filename)
         ).pipe(Layer.provide(sqliteLayer({ filename })))
       const filename = options.path ?? ":memory:"
       if (filename === ":memory:") return provide(filename)

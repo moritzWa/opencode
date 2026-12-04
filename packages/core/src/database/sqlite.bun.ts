@@ -3,6 +3,9 @@ import { SqliteClient } from "@effect/sql-sqlite-bun"
 import { Layer } from "effect"
 import type { SqlClient } from "effect/sql"
 
+// Bun can checkpoint the WAL from a worker thread (see WalCheckpoint).
+export const supportsWalCheckpointWorker = true
+
 export const supportsTuningPragmas = true
 
 // Foreign keys default OFF and can be toggled per connection.
