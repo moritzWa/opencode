@@ -2612,6 +2612,7 @@ export type ConfigEntry =
         }
         compaction?: {
           auto?: boolean
+          fallbackModels?: Array<string | { providerID: string; model: string; variant?: string }>
           background?: boolean
           keep?: { tokens?: number }
           buffer?: ConfigCompactionPercent | number

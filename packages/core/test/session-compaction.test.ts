@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import {
   AIError,
   AuthenticationError,
+  RateLimitError,
   TransportError,
   InvalidRequestError,
   LLMClient,
@@ -75,6 +76,10 @@ const cost = [
 const client = Layer.mock(LLMClient.Service)({
   stream: (request: LLMRequest) => {
     requests.push(request)
+    if (request.model.id === "quota-summarizer" || request.model.id === "quota-backup")
+      return Stream.fail(
+        new AIError({ reason: new RateLimitError({ message: "Weekly quota exhausted", retryAfterMs: 60_000 }) }),
+      )
     if (request.model.id === "silent-summary") return Stream.never
     if (request.model.id === "retry-summary")
       return Stream.fail(
@@ -147,12 +152,12 @@ const it = testEffect(
       SessionRunnerModel.node.replace(
         Layer.succeed(SessionRunnerModel.Service, {
           select: () => Effect.die("unused SessionRunnerModel.select"),
-          resolve: () =>
+          resolve: (session) =>
             Effect.succeed(
               SessionRunnerModel.resolved(
                 LanguageModel.make({
-                  id: "unavailable-summarizer",
-                  provider: "test",
+                  id: session.model?.id ?? "unavailable-summarizer",
+                  provider: session.model?.providerID ?? "test",
                   route: OpenAIChat.route,
                 }),
                 { capabilities: resolved.capabilities, cost: [], limit: resolved.limit },
@@ -707,6 +712,100 @@ it.effect("falls back from a pinned compaction model without leaving an orphan c
     const messages = yield* store.context(session.id)
     expect(messages.filter((message) => message.type === "compaction")).toHaveLength(1)
     expect(messages.at(-1)).toMatchObject({ type: "compaction", status: "completed", model: resolved.ref })
+  }),
+)
+
+it.effect("compaction tries every configured fallback once and cools exhausted models without changing the chat", () =>
+  Effect.gen(function* () {
+    requests = []
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "retry", (event) =>
+      Effect.sync(() => {
+        event.decision = { retry: false }
+      }),
+    )
+    const agents = yield* Agent.Service
+    yield* agents.transform((editor) =>
+      editor.update(Agent.ID.make("compaction"), (agent) => {
+        agent.model = Model.Ref.parse("test/quota-summarizer")
+      }),
+    )
+    const compaction = yield* SessionCompaction.Service
+    yield* compaction.transform((editor) =>
+      editor.configure({
+        fallbackModels: [
+          Model.Ref.parse("test/quota-backup"),
+          Model.Ref.parse("test/quota-backup"),
+          Model.Ref.parse("openai/gpt-6.2-sol"),
+        ],
+      }),
+    )
+    const session = yield* insertSession(Session.ID.make("ses_compaction_ladder"))
+    const context = loaded(session, [textUser("Preserve my outstanding work")])
+    expect(yield* compaction.compact({ reason: "overflow", context })).toEqual({ status: "completed" })
+    expect(requests.map((request) => String(request.model.id))).toEqual([
+      "quota-summarizer",
+      "quota-backup",
+      "gpt-6.2-sol",
+    ])
+    const store = yield* SessionStore.Service
+    expect((yield* store.context(session.id)).at(-1)).toMatchObject({
+      type: "compaction",
+      status: "completed",
+      model: { providerID: "openai", id: "gpt-6.2-sol" },
+    })
+    expect((yield* store.get(session.id))?.model).toEqual(session.model)
+    requests = []
+    expect(yield* compaction.compact({ reason: "overflow", context })).toEqual({ status: "completed" })
+    expect(requests.map((request) => String(request.model.id))).toEqual(["gpt-6.2-sol"])
+    yield* TestClock.adjust("31 minutes")
+    requests = []
+    expect(yield* compaction.compact({ reason: "overflow", context })).toEqual({ status: "completed" })
+    expect(requests.map((request) => String(request.model.id))).toEqual([
+      "quota-summarizer",
+      "quota-backup",
+      "gpt-6.2-sol",
+    ])
+  }),
+)
+
+it.effect("an exhausted chat model is not retried after the same pinned summarizer and backup fail", () =>
+  Effect.gen(function* () {
+    requests = []
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "retry", (event) =>
+      Effect.sync(() => {
+        event.decision = { retry: false }
+      }),
+    )
+    const agents = yield* Agent.Service
+    yield* agents.transform((editor) =>
+      editor.update(Agent.ID.make("compaction"), (agent) => {
+        agent.model = Model.Ref.parse("test/quota-summarizer")
+      }),
+    )
+    const compaction = yield* SessionCompaction.Service
+    yield* compaction.transform((editor) =>
+      editor.configure({ fallbackModels: [Model.Ref.parse("test/quota-backup")] }),
+    )
+    const session = yield* insertSession(Session.ID.make("ses_compaction_ladder_failed"))
+    const context = {
+      ...loaded(session, [textUser("Keep this history")]),
+      model: {
+        ...resolved,
+        ref: Model.Ref.parse("test/quota-summarizer"),
+        model: LanguageModel.make({ id: "quota-summarizer", provider: "test", route: OpenAIChat.route }),
+      },
+    }
+    expect(yield* compaction.compact({ reason: "overflow", context })).toMatchObject({
+      status: "failed",
+      error: { type: "provider.rate-limit" },
+    })
+    expect(requests.map((request) => String(request.model.id))).toEqual(["quota-summarizer", "quota-backup"])
+    const store = yield* SessionStore.Service
+    expect((yield* store.context(session.id)).filter((message) => message.type === "compaction")).toMatchObject([
+      { status: "failed" },
+    ])
   }),
 )
 
