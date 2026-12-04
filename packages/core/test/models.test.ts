@@ -1312,4 +1312,73 @@ describe("ModelsDev Service", () => {
       expect(final.calls.length).toBeGreaterThanOrEqual(1)
     }),
   )
+  // models.dev served `{}` on Dec 1 2026; publishing it dropped every catalog provider in every Location at once.
+  it.live("refresh(false) ignores an empty catalog instead of publishing it", () =>
+    Effect.gen(function* () {
+      const cache = makeCache()
+      writeCache(cache, fixture, Date.now() - 10 * 60 * 1000)
+      const body = cache.values.get(cacheKey)
+      const state = yield* Ref.make({ ...initialState, body: "{}" })
+      const result = yield* provided(
+        state,
+        cache,
+        Effect.gen(function* () {
+          const svc = yield* ModelsDev.Service
+          const bus = yield* Bus.Service
+          const event = yield* bus.subscribe(ModelsDev.Event.Refreshed).pipe(
+            Stream.take(1),
+            Stream.runCollect,
+            Effect.forkScoped,
+            Effect.flatMap((fiber) =>
+              Effect.gen(function* () {
+                yield* Effect.yieldNow
+                yield* svc.refresh(false)
+                return yield* Fiber.join(fiber).pipe(Effect.timeoutOption("50 millis"))
+              }),
+            ),
+          )
+          expect(event._tag).toBe("None")
+          return yield* svc.get()
+        }),
+      )
+      expect((yield* Ref.get(state)).calls).toHaveLength(1)
+      expect(result).toEqual(fixtureSnapshot)
+      expect(cache.values.get(cacheKey)).toBe(body)
+    }),
+  )
+
+  it.live("get() skips an empty cached catalog and serves the bundled snapshot", () =>
+    Effect.gen(function* () {
+      const cache = makeCache()
+      writeCacheText(cache, "{}")
+      const state = yield* Ref.make(initialState)
+      const result = yield* provided(
+        state,
+        cache,
+        ModelsDev.Service.use((s) => s.get()),
+      )
+      expect(result.find((snapshot) => snapshot.info.id === "anthropic")).toBeDefined()
+      // The empty entry is dropped, so the next refresh fetches a full catalog.
+      expect(cache.values.has(cacheKey)).toBe(false)
+    }),
+  )
+
+  it.live("refresh(false) skips If-None-Match when no digest backs the cached body", () =>
+    Effect.gen(function* () {
+      const cache = makeCache()
+      cache.values.set(metaKey, { updatedAt: 0, etag: 'W/"orphan"' })
+      const state = yield* Ref.make({ ...initialState, body: JSON.stringify(fixture2) })
+      const result = yield* provided(
+        state,
+        cache,
+        Effect.gen(function* () {
+          const svc = yield* ModelsDev.Service
+          yield* svc.refresh(false)
+          return yield* svc.get()
+        }),
+      )
+      expect((yield* Ref.get(state)).calls.map((call) => call.ifNoneMatch)).toEqual([undefined])
+      expect(result).toEqual(fixture2Snapshot)
+    }),
+  )
 })

@@ -18,7 +18,9 @@ export function DialogModel(props: { providerID?: string }) {
   const local = useLocal()
   const dialog = useDialog()
   const newDesigns = useNewDesigns()
-  const connected = useConnected()
+  const location = useLocation()
+  // The same Location whose models the pickers list, which may not be the default one.
+  const connected = useConnected(() => location.ref)
 
   function select(providerID: string, modelID: string) {
     local.model.set({ providerID, modelID }, { recent: true })
@@ -76,7 +78,7 @@ function DialogConnectedModels(props: {
   const freeGroup = (model: ModelInfo) =>
     newDesigns() && !props.providerID && model.providerID === "opencode" && isFreeModel(model)
 
-  const connected = useConnected()
+  const connected = useConnected(() => location.ref)
   const providers = createMemo(
     () => new Map((data.location.provider.list(location.ref) ?? []).map((item) => [item.id, item])),
   )

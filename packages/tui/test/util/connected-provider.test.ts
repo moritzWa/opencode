@@ -53,6 +53,14 @@ describe("hasConnectedProvider", () => {
       { integrations: [], providers: [{ id: "opencode" }], models: [ollama] },
       false,
     ],
+    ["integrations not loaded yet", { integrations: undefined, providers: [], models: [] }, true],
+    ["providers not loaded yet", { integrations: [], providers: undefined, models: [] }, true],
+    ["models not loaded yet", { integrations: [], providers: [], models: undefined }, true],
+    [
+      "models read after a catalog rebuild that the empty provider list predates",
+      { integrations: [], providers: [], models: [opencode, ollama] },
+      true,
+    ],
   ])("%s", (_, input, expected) => {
     expect(hasConnectedProvider(input)).toBe(expected)
   })
