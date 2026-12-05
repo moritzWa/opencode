@@ -59,7 +59,7 @@ test("a committed revert cuts the transcript at the boundary even when message I
   }
 })
 
-test("a committed revert re-reads the transcript and inbox when the boundary is not loaded", async () => {
+test("a committed revert re-reads the transcript when the boundary is not loaded", async () => {
   const requests: string[] = []
   const setup = fixture(async (request) => {
     const url = new URL(request.url)
