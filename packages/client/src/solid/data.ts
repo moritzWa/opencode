@@ -1362,7 +1362,10 @@ export function createData(config: CreateDataInput) {
           sync.invalidate(`session.message:${event.data.sessionID}`)
           refresh(() => result.session.message.sync(event.data.sessionID))
         }
-        if (store.session.pending[event.data.sessionID]?.length) {
+        const pending = store.session.pending[event.data.sessionID] ?? []
+        const boundary = pending.findIndex((item) => item.id === event.data.to)
+        if (boundary !== -1) setStore("session", "pending", event.data.sessionID, pending.slice(0, boundary))
+        else if (pending.length) {
           sync.invalidate(`session.pending:${event.data.sessionID}`)
           refresh(() => result.session.pending.sync(event.data.sessionID))
         }

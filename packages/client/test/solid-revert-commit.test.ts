@@ -83,3 +83,28 @@ test("a committed revert re-reads the transcript when the boundary is not loaded
     setup.dispose()
   }
 })
+
+test("a committed revert drops pending prompts by position, not by ID order", () => {
+  const setup = fixture(async () => Response.json({ data: [], cursor: {} }))
+  try {
+    ;["msg_001", "msg_b88990bf3844", "msg_003", "msg_004"].forEach((inboxID, seq) =>
+      setup.emit({
+        id: `evt_enqueued_${seq}`,
+        type: "session.inbox.enqueued",
+        created: seq,
+        durable: { aggregateID: sessionID, seq, version: 1 },
+        data: { sessionID, inboxID, item: { type: "user", delivery: "steer", payload: { text: inboxID } } },
+      } as OpenCodeEvent),
+    )
+    setup.emit({
+      id: "evt_committed",
+      type: "session.revert.committed",
+      created: 9,
+      durable: { aggregateID: sessionID, seq: 9, version: 1 },
+      data: { sessionID, to: "msg_003" },
+    } as OpenCodeEvent)
+    expect(setup.data.session.pending.list(sessionID).map((item) => item.id)).toEqual(["msg_001", "msg_b88990bf3844"])
+  } finally {
+    setup.dispose()
+  }
+})
