@@ -35,30 +35,25 @@ const schedule = (network: boolean) =>
     }),
   )
 
-// This machine has no network path to the provider: the host name didn't resolve, or there is no route or interface.
-// While that lasts every attempt fails before reaching the provider, and the outage behind it (a router restart, a
-// dropped VPN, a laptop between networks) usually outlasts the general allowance, so these retry on their own budget:
-// exponential from 2s capped at 30s per gap, for up to an hour after the first one. A refused connection is left out:
-// something answered, so it is the server's state.
+// No DNS answer, route, or interface. A refused connection is different: something answered.
 const UNREACHABLE_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "ENETDOWN"])
-export const UNREACHABLE_WINDOW = Duration.hours(1)
 const UNREACHABLE_GAP_MAX = 30_000
 
 /** Whether the failure says this machine has no network path to the provider's host. */
 export const isUnreachable = (error: AIError) =>
   error.reason._tag === "Transport" && error.reason.code !== undefined && UNREACHABLE_CODES.has(error.reason.code)
 
-const unreachableSchedule = Schedule.max([
-  Schedule.min([Schedule.exponential("2 seconds"), Schedule.spaced(Duration.millis(UNREACHABLE_GAP_MAX))]),
-  Schedule.during(UNREACHABLE_WINDOW),
-]).pipe(
-  Schedule.jittered,
-  Schedule.setInputType<Input>(),
-  // Jitter scales the capped gap by up to 1.2, so cap it again after.
-  Schedule.modifyDelay(({ duration }) =>
-    Effect.succeed(Duration.millis(Math.min(Math.ceil(Duration.toMillis(duration)), UNREACHABLE_GAP_MAX))),
-  ),
-)
+const unreachableSchedule = (keepWaiting: boolean) => {
+  const backoff = Schedule.min([Schedule.exponential("2 seconds"), Schedule.spaced(UNREACHABLE_GAP_MAX)])
+  return (keepWaiting ? backoff : Schedule.max([backoff, Schedule.during("1 hour")])).pipe(
+    Schedule.jittered,
+    Schedule.setInputType<Input>(),
+    // Jitter scales the capped gap by up to 1.2, so cap it again after.
+    Schedule.modifyDelay(({ duration }) =>
+      Effect.succeed(Duration.millis(Math.min(Math.ceil(Duration.toMillis(duration)), UNREACHABLE_GAP_MAX))),
+    ),
+  )
+}
 
 // A timed-out attempt already waited minutes before failing, so the general allowance would let a
 // dead provider hold a call for most of an hour. Cap those attempts well below it.
@@ -99,58 +94,67 @@ const networkCodes = new Set([
 ])
 
 // Provider adapters can retain a native network failure below several wrapper causes.
-const isWrappedNetworkFailure = (cause: unknown): boolean => {
+const isWrappedNetworkFailure = (cause: unknown, codes: ReadonlySet<string>): boolean => {
   const seen = new Set<unknown>()
   while (cause !== undefined && !seen.has(cause)) {
     seen.add(cause)
     const failure = Option.getOrUndefined(decodeNetworkCause(cause))
     if (!failure) return false
-    if (failure.code && networkCodes.has(failure.code)) return true
+    if (failure.code && codes.has(failure.code)) return true
     cause = failure.cause
   }
   return false
 }
 
-export const policy = Effect.gen(function* () {
-  const step = yield* Schedule.toStep(schedule(false))
-  const network = yield* Schedule.toStep(schedule(true))
-  const unreachable = yield* Schedule.toStep(unreachableSchedule)
-  let attempt = 1
-  let timeouts = 0
-  return (input: Input) =>
-    Effect.gen(function* () {
-      const now = yield* Clock.currentTimeMillis
-      const timeout =
-        input.cause.reason._tag === "Transport" &&
-        (input.cause.reason.code === "Timeout" || input.cause.reason.code === "idle-timeout")
-      const disconnected =
-        (input.cause.reason._tag === "Transport" &&
-          input.cause.reason.code !== undefined &&
-          networkCodes.has(input.cause.reason.code)) ||
-        ((input.cause.reason._tag === "Transport" || input.cause.reason._tag === "UnknownProvider") &&
-          isWrappedNetworkFailure(input.cause.reason.cause)) ||
-        (input.cause.reason._tag === "ProviderInternal" &&
-          Option.exists(decodeProxyNetworkFailure(input.cause.reason.body), (body) =>
-            networkCodes.has(body.error.code),
-          ))
-      const advance = input.retry && isUnreachable(input.cause) ? unreachable : disconnected && !timeout ? network : step
-      const next = yield* advance(now, input).pipe(Pull.catchDone(() => Effect.succeed(undefined)))
-      if (!next) return undefined
-      const [, duration] = next
-      attempt++
-      if (timeout) timeouts++
-      return {
-        attempt,
-        delay: Math.ceil(Duration.toMillis(duration)),
-        retry: input.retry && timeouts <= MAX_TIMEOUT_RETRIES,
-      }
-    })
-})
+const hasNetworkFailure = (error: AIError, codes: ReadonlySet<string>): boolean => {
+  const reason = error.reason
+  return (
+    (reason._tag === "Transport" && reason.code !== undefined && codes.has(reason.code)) ||
+    ((reason._tag === "Transport" || reason._tag === "UnknownProvider") &&
+      isWrappedNetworkFailure(reason.cause, codes)) ||
+    (reason._tag === "ProviderInternal" &&
+      Option.exists(decodeProxyNetworkFailure(reason.body), (body) => codes.has(body.error.code)))
+  )
+}
+
+export const policy = ({ keepWaitingForNetwork = false } = {}) =>
+  Effect.gen(function* () {
+    const step = yield* Schedule.toStep(schedule(false))
+    const network = yield* Schedule.toStep(schedule(true))
+    const unreachable = yield* Schedule.toStep(unreachableSchedule(keepWaitingForNetwork))
+    let attempt = 1
+    let timeouts = 0
+    return (input: Input) =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis
+        const timeout =
+          input.cause.reason._tag === "Transport" &&
+          (input.cause.reason.code === "Timeout" || input.cause.reason.code === "idle-timeout")
+        const offline =
+          input.retry &&
+          (keepWaitingForNetwork ? hasNetworkFailure(input.cause, UNREACHABLE_CODES) : isUnreachable(input.cause))
+        const advance = offline
+          ? unreachable
+          : !timeout && hasNetworkFailure(input.cause, networkCodes)
+            ? network
+            : step
+        const next = yield* advance(now, input).pipe(Pull.catchDone(() => Effect.succeed(undefined)))
+        if (!next) return undefined
+        const [, duration] = next
+        attempt++
+        if (timeout && !offline) timeouts++
+        return {
+          attempt,
+          delay: Math.ceil(Duration.toMillis(duration)),
+          retry: input.retry && (offline || timeouts <= MAX_TIMEOUT_RETRIES),
+        }
+      })
+  })
 
 /** Retry a buffered model call from scratch; failed attempts never contribute to its returned output. */
 export const retry = <A, R>(effect: Effect.Effect<A, AIError, R>) =>
   Effect.gen(function* () {
-    const decide = yield* policy
+    const decide = yield* policy()
     while (true) {
       const result = yield* Effect.result(effect)
       if (result._tag === "Success") return result.success
@@ -181,7 +185,7 @@ const notRun = (error: AIError) => {
 /** Retry a one-shot call only when the provider clearly didn't run it: rate limits, overload, unreachable hosts. */
 export const retryOneShot = <A, R>(effect: Effect.Effect<A, AIError, R>) =>
   Effect.gen(function* () {
-    const decide = yield* policy
+    const decide = yield* policy()
     let retries = 0
     while (true) {
       const result = yield* Effect.result(effect)

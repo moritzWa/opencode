@@ -90,25 +90,32 @@ describe("SessionRunnerRetry.policy", () => {
           body: JSON.stringify({ type: "error", error: { type: "subscription.upstream_network", code: "ENOTFOUND" } }),
         }),
       })
-      expect(yield* decisions(proxied, 12)).toEqual(Array(12).fill(true))
+      expect(yield* decisions(proxied, 721)).toEqual(Array(721).fill(true))
     }),
   )
-  it.effect("keeps retrying an unreachable host for an hour with gaps of at most 30 seconds", () =>
+  it.effect("keeps retrying an unreachable host past the bounded budgets with gaps of at most 30 seconds", () =>
     Effect.gen(function* () {
       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
       const started = yield* Clock.currentTimeMillis
-      const delays: number[] = []
-      while (true) {
+      while ((yield* Clock.currentTimeMillis) - started < Duration.toMillis("8 hours")) {
         const decision = yield* policy(input(dnsFailure))
-        if (!decision.retry) break
-        delays.push(decision.delay)
+        if (!decision.retry) throw new Error("A DNS outage ended the active turn")
+        expect(decision.delay).toBeGreaterThanOrEqual(1_600)
+        expect(decision.delay).toBeLessThanOrEqual(30_000)
         yield* TestClock.adjust(Duration.millis(decision.delay))
       }
-      const waited = (yield* Clock.currentTimeMillis) - started
-      expect(delays.length).toBeGreaterThan(100)
-      expect(Math.max(...delays)).toBeLessThanOrEqual(30_000)
-      expect(waited).toBeGreaterThanOrEqual(Duration.toMillis(ModelRetry.UNREACHABLE_WINDOW))
-      expect(waited).toBeLessThanOrEqual(Duration.toMillis(ModelRetry.UNREACHABLE_WINDOW) + 30_000)
+    }),
+  )
+
+  it.effect("keeps the deadline for buffered calls and respects non-retryable session failures", () =>
+    Effect.gen(function* () {
+      const buffered = yield* ModelRetry.policy()
+      expect((yield* buffered({ cause: dnsFailure, retry: true }))?.retry).toBe(true)
+      yield* TestClock.adjust("61 minutes")
+      expect(yield* buffered({ cause: dnsFailure, retry: true })).toBeUndefined()
+
+      const session = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
+      expect((yield* session({ ...input(dnsFailure), retry: false })).retry).toBe(false)
     }),
   )
 

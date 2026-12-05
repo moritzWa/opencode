@@ -33,7 +33,8 @@ export interface Decision {
 
 export const policy = (sessionID: SessionSchema.ID) =>
   Effect.gen(function* () {
-    const decide = yield* ModelRetry.policy
+    // A disconnected laptop isn't a failed turn. Keep the drain alive until connectivity returns or the user cancels.
+    const decide = yield* ModelRetry.policy({ keepWaitingForNetwork: true })
     return (input: Input) =>
       Effect.gen(function* () {
         const next = yield* decide(input)

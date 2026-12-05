@@ -6603,6 +6603,58 @@ describe("SessionRunnerLLM", () => {
     })
   }
 
+  scenario("resumes the same turn after a WebSocket timeout and three hours without DNS", function* (s) {
+    const dns = new AIError({
+      reason: new TransportError({
+        message: "getaddrinfo ENOTFOUND chatgpt.com",
+        transport: "http",
+        operation: "request",
+        code: "ENOTFOUND",
+        url: "https://chatgpt.com/backend-api/codex/responses",
+      }),
+    })
+    yield* s.admit("Continue after reconnecting")
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "retry", (event) =>
+      Effect.sync(() => {
+        // Fast-forward the time between DNS failures without running hundreds of identical turns.
+        if (event.attempt === 3 && event.decision.retry) event.decision = { retry: true, delay: 3 * 60 * 60_000 }
+      }),
+    )
+    yield* s.llm.push(
+      Stream.fail(
+        new AIError({
+          reason: new TransportError({
+            message: "Timed out waiting for WebSocket data",
+            transport: "websocket",
+            operation: "read",
+            code: "Timeout",
+          }),
+        }),
+      ),
+      Stream.fail(dns),
+      Stream.fail(dns),
+      TestLLM.text("Recovered", "outage-retry-success"),
+    )
+
+    const scheduled = yield* subscribeRetries(s)
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* Queue.take(scheduled)
+    yield* TestClock.adjust("2400 millis")
+    const assistant = yield* Queue.take(scheduled)
+    yield* TestClock.adjust("3 hours")
+    expect(yield* Queue.take(scheduled)).toBe(assistant)
+    yield* TestClock.adjust("4800 millis")
+    yield* Fiber.join(run)
+
+    expect(s.requests).toHaveLength(4)
+    expect(s.requests[3]?.messages).toEqual(s.requests[0]?.messages)
+    expect(yield* s.context).toMatchObject([
+      Expected.user("Continue after reconnecting"),
+      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
+    ])
+  })
+
   scenario("does not start another physical attempt after interruption during retry backoff", function* (s) {
     yield* s.admit("Interrupt retry backoff")
     yield* s.llm.push(Stream.fail(providerUnavailable()), TestLLM.text("Must not run", "unused-retry"))
