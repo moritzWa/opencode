@@ -1350,18 +1350,25 @@ export function createData(config: CreateDataInput) {
         if (store.session.info[event.data.sessionID]) {
           setStore("session", "info", event.data.sessionID, "revert", undefined)
         }
-        // The projector also deletes inbox items enqueued at or after the boundary without a cancel event.
-        setStore(
-          "session",
-          "pending",
-          event.data.sessionID,
-          (store.session.pending[event.data.sessionID] ?? []).filter((item) => item.id < event.data.to),
-        )
-        message.update(event.data.sessionID, (draft, index) => {
-          const position = draft.findIndex((item) => item.id >= event.data.to)
-          if (position === -1) return
-          for (const item of draft.splice(position)) index.delete(item.id)
-        })
+        // The projector deletes by sequence, and IDs do not sort in sequence (peer messages use random IDs), so
+        // cut by the boundary's position and let the server's inbox decide which pending items survive.
+        if (messageIndex.get(event.data.sessionID)?.has(event.data.to))
+          message.update(event.data.sessionID, (draft, index) => {
+            const position = index.get(event.data.to)
+            if (position === undefined) return
+            for (const item of draft.splice(position)) index.delete(item.id)
+          })
+        else {
+          sync.invalidate(`session.message:${event.data.sessionID}`)
+          refresh(() => result.session.message.sync(event.data.sessionID))
+        }
+        const pending = store.session.pending[event.data.sessionID] ?? []
+        const boundary = pending.findIndex((item) => item.id === event.data.to)
+        if (boundary !== -1) setStore("session", "pending", event.data.sessionID, pending.slice(0, boundary))
+        else if (pending.length) {
+          sync.invalidate(`session.pending:${event.data.sessionID}`)
+          refresh(() => result.session.pending.sync(event.data.sessionID))
+        }
         return
       case "session.compaction.delta":
         if (!store.session.message[event.data.sessionID]) return
