@@ -61,7 +61,7 @@ it.effect("reconnects instead of timing out when the computer slept during a res
     clock.state.asleep = 2 * 60 * 60_000
     yield* TestClock.adjust("30 seconds")
     const result = yield* Fiber.join(fiber)
-    expect(result).toMatchObject({ _tag: "Failure", failure: { reason: { _tag: "Transport", operation: "read" } } })
+    expect(result).toMatchObject({ _tag: "Failure", failure: { reason: { _tag: "Network", operation: "read" } } })
     if (result._tag === "Failure") expect(isRetryable(result.failure)).toBe(true)
   }),
 )

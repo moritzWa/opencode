@@ -129,7 +129,7 @@ it.live("actual HTTP failure switches once and keeps completed production write 
       }),
     )
     yield* state.session.prompt({ sessionID: state.sessionID, text: "Write completed.txt then finish", resume: false })
-    yield* state.runner.drain({ sessionID: state.sessionID, force: false })
+    yield* state.runner.drain({ sessionID: state.sessionID })
     expect(recoveries).toBe(1)
     expect(requests.filter((request) => request.model === "gpt-6.1-sol")).toHaveLength(1)
     const fallbackRequest = requests.find((request) => request.model === "gpt-6.1-sol")
@@ -146,7 +146,7 @@ it.live("actual HTTP failure switches once and keeps completed production write 
       ),
     ).toHaveLength(1)
     // An idle wake cannot reissue a completed request.
-    yield* state.runner.drain({ sessionID: state.sessionID, force: false })
+    yield* state.runner.drain({ sessionID: state.sessionID })
     expect(requests.filter((request) => request.model === "gpt-6.1-sol")).toHaveLength(1)
   }),
 )
@@ -165,7 +165,7 @@ it.live("persistent fallback failure ends clearly with one durable recovery per 
       }),
     )
     yield* state.session.prompt({ sessionID: state.sessionID, text: "Outstanding request", resume: false })
-    const first = yield* state.runner.drain({ sessionID: state.sessionID, force: false }).pipe(Effect.exit)
+    const first = yield* state.runner.drain({ sessionID: state.sessionID }).pipe(Effect.exit)
     expect(Exit.isFailure(first)).toBe(true)
     expect(recoveries).toBe(1)
     const history = yield* state.store.context(state.sessionID)
@@ -173,7 +173,7 @@ it.live("persistent fallback failure ends clearly with one durable recovery per 
     const last = history.findLast((message) => message.type === "assistant")
     expect(last?.type === "assistant" && last.error?.message).toContain("upstream refresh unavailable")
     // A new drain reads the persisted marker, rather than in-memory handled sets.
-    yield* state.runner.drain({ sessionID: state.sessionID, force: true }).pipe(Effect.exit)
+    yield* state.runner.drain({ sessionID: state.sessionID, at: { _tag: "Fresh", forced: true } }).pipe(Effect.exit)
     expect(recoveries).toBe(1)
   }),
 )
@@ -197,7 +197,7 @@ it.live("user interruption during recovery policy cannot revive the cancelled re
       ),
     )
     yield* state.session.prompt({ sessionID: state.sessionID, text: "Cancel this", resume: false })
-    const fiber = yield* state.runner.drain({ sessionID: state.sessionID, force: false }).pipe(Effect.forkChild)
+    const fiber = yield* state.runner.drain({ sessionID: state.sessionID }).pipe(Effect.forkChild)
     yield* Deferred.await(entered)
     yield* Fiber.interrupt(fiber)
     expect(requests.some((request) => request.model === "gpt-6.1-sol")).toBe(false)
@@ -224,8 +224,8 @@ it.live("concurrent sessions each recover once without a global handled flag", (
     yield* second.session.prompt({ sessionID: second.sessionID, text: "Second", resume: false })
     yield* Effect.all(
       [
-        first.runner.drain({ sessionID: first.sessionID, force: false }),
-        second.runner.drain({ sessionID: second.sessionID, force: false }),
+        first.runner.drain({ sessionID: first.sessionID }),
+        second.runner.drain({ sessionID: second.sessionID }),
       ],
       { concurrency: "unbounded" },
     )
@@ -256,7 +256,7 @@ it.live("restart reopens persisted runner state after recovery commit without lo
         }),
       )
       yield* state.session.prompt({ sessionID: state.sessionID, text: "Finish across shutdown", resume: false })
-      const fiber = yield* state.runner.drain({ sessionID: state.sessionID, force: false }).pipe(Effect.forkChild)
+      const fiber = yield* state.runner.drain({ sessionID: state.sessionID }).pipe(Effect.forkChild)
       // The fallback HTTP request can only arrive after the atomic model+marker commit.
       yield* Effect.promise(() => entered.promise)
       yield* Fiber.interrupt(fiber)
@@ -275,7 +275,7 @@ it.live("restart reopens persisted runner state after recovery commit without lo
           recoveries++
         }),
       )
-      yield* state.runner.drain({ sessionID: state.sessionID, force: true })
+      yield* state.runner.drain({ sessionID: state.sessionID, at: { _tag: "Fresh", forced: true } })
       const history = yield* state.store.context(state.sessionID)
       expect(history.filter((message) => message.type === "synthetic" && message.metadata?.recovery)).toHaveLength(1)
       expect(

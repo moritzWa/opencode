@@ -29,7 +29,7 @@ test("V1 daily keybindings, paste behavior, model policy and hidden hints surviv
     "command.palette.show": "ctrl+p,ctrl+t",
     "variant.cycle": "none",
     "session.sidebar.toggle": "<leader>b,ctrl+q",
-    "session.search": "<leader>f",
+    "session.find": "<leader>f",
     "prompt.paste": { key: "ctrl+v,super+v", preventDefault: false },
   })
 })

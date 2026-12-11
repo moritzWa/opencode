@@ -1,5 +1,6 @@
 import { expect } from "bun:test"
-import { LanguageModel, SystemPart } from "../../ai/src"
+import { Secret, SystemPart } from "../../ai/src"
+import { languageModel } from "../../ai/test/lib/model"
 import { OpenAIChat } from "../../ai/src/protocols/openai-chat"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
@@ -82,7 +83,7 @@ it.live("generates validated objects over HTTP using fork context and only the f
                     deltaChunk({ role: "assistant", content: '{"selected_memories":["text-must-not-pass"]}' }),
                     finishChunk("stop"),
                   )
-                : sseEvents(toolCallChunk("call_output", "generate_object", output), finishChunk("tool_calls")),
+                : sseEvents(toolCallChunk("call_output", "respond", output), finishChunk("tool_calls")),
               { headers: { "content-type": "text/event-stream" } },
             )
           },
@@ -91,10 +92,11 @@ it.live("generates validated objects over HTTP using fork context and only the f
       (server) => Effect.promise(() => server.stop(true)),
     )
     const model = SessionRunnerModel.resolved(
-      LanguageModel.make({
+      languageModel({
         id: "fork-model",
         provider: "local-fixture",
-        route: OpenAIChat.route.with({ endpoint: { baseURL: `${provider.url}v1/` } }),
+        api: OpenAIChat.api.with({ baseURL: `${provider.url}v1/`, metadataKey: "openai" }),
+        auth: { type: "key", key: Secret.make("fixture") },
       }),
       {
         capabilities: { tools: true, input: ["text"], output: ["text"] },
@@ -248,10 +250,10 @@ it.live("generates validated objects over HTTP using fork context and only the f
       expect(request.body.tools).toEqual([
         expect.objectContaining({
           type: "function",
-          function: expect.objectContaining({ name: "generate_object", parameters: schema }),
+          function: expect.objectContaining({ name: "respond", parameters: schema }),
         }),
       ])
-      expect(request.body.tool_choice).toEqual({ type: "function", function: { name: "generate_object" } })
+      expect(request.body.tool_choice).toEqual({ type: "function", function: { name: "respond" } })
       const messages = JSON.stringify(request.body.messages)
       expect(messages).not.toContain("Parent system must not leak")
       for (const text of [

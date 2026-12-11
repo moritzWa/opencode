@@ -1,6 +1,5 @@
-import { Auth, LLMClient, RequestExecutor } from "@opencode/ai/route"
-import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
-import type { LanguageModel } from "@opencode/ai"
+import { AI, Secret, type LanguageModel } from "@opencode/ai/effect"
+import { ChatCompletions } from "@opencode/ai/apis"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import { Database } from "@opencode/core/database/database"
@@ -41,6 +40,7 @@ import { Environment } from "@opencode/core/environment/index"
 import { Effect, Layer } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { languageModel } from "../../../ai/test/lib/model"
 import { promptLocationNode } from "./prompt-location"
 import { permissionLayer } from "../lib/permission"
 
@@ -52,7 +52,7 @@ export function recoveryRunnerLayer(
   primary?: LanguageModel,
   database = ":memory:",
 ) {
-  const client = LLMClient.layer.pipe(Layer.provide(RequestExecutor.layer), Layer.provide(FetchHttpClient.layer))
+  const client = AI.layer.pipe(Layer.provide(FetchHttpClient.layer))
   const models = Layer.mock(SessionRunnerModel.Service)({
     select: (session) =>
       Effect.succeed({
@@ -67,9 +67,12 @@ export function recoveryRunnerLayer(
         SessionRunnerModel.resolved(
           !session.model && primary
             ? primary
-            : OpenAIChat.route
-                .with({ endpoint: { baseURL }, auth: Auth.bearer("fixture") })
-                .model({ id: session.model?.id ?? "claude-subscription" }),
+            : languageModel({
+                id: session.model?.id ?? "claude-subscription",
+                provider: "openai",
+                api: ChatCompletions.with({ baseURL, metadataKey: "openai" }),
+                auth: { type: "key", key: Secret.make("fixture") },
+              }),
           {
             capabilities: { tools: true, input: ["text"], output: ["text"] },
             cost: [],
@@ -99,7 +102,7 @@ export function recoveryRunnerLayer(
   const replacements: LayerNode.Replacements = [
     Database.node.replace(Database.configured({ path: database })),
     Snapshot.node.replace(Snapshot.noopLayer),
-    LayerNodePlatform.llmClient.replace(client),
+    LayerNodePlatform.aiClient.replace(client),
     SessionRunnerModel.node.replace(models),
     InstructionBuiltIns.node.replace(builtins),
     InstructionDiscovery.node.replace(discovery),
@@ -118,7 +121,8 @@ export function recoveryRunnerLayer(
     Effect.gen(function* () {
       const sessions = yield* SessionRunner.Service
       const coordinator = yield* SessionRunCoordinator.make<Session.ID, SessionRunner.RunError>({
-        drain: (sessionID, force) => sessions.drain({ sessionID, force }).pipe(Effect.asVoid),
+        drain: (sessionID, force) =>
+          sessions.drain({ sessionID, at: { _tag: "Fresh", forced: force } }).pipe(Effect.asVoid),
       })
       return SessionExecution.Service.of({
         active: coordinator.active,
