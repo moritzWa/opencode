@@ -659,6 +659,26 @@ export const boundary = Effect.fn("SessionInbox.boundary")(function* (
   return plan(yield* pending(db, sessionID), reach)
 })
 
+/** Ids of pending user prompts delivered as steers: input the model has not read yet. */
+export const steeredUserIDs = Effect.fn("SessionInbox.steeredUserIDs")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+) {
+  const rows = yield* db
+    .select({ id: SessionInboxTable.id })
+    .from(SessionInboxTable)
+    .where(
+      and(
+        eq(SessionInboxTable.session_id, sessionID),
+        eq(SessionInboxTable.type, "user"),
+        eq(SessionInboxTable.delivery, "steer"),
+      ),
+    )
+    .all()
+    .pipe(Effect.orDie)
+  return new Set(rows.map((row) => row.id))
+})
+
 /** Which pending rows count: "input" means any item in either delivery mode. */
 export type Scope = "input" | Delivery
 
