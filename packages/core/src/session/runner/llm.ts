@@ -33,6 +33,7 @@ import { ThinkingSignature } from "../thinking-signature.js"
 import { toSessionError } from "../to-session-error.js"
 import { DrainResult, reach, Service, type Interface, type Position } from "./index.js"
 import { Snapshot } from "../../snapshot.js"
+import { Tool } from "../../tool.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { aiClient } from "../../effect/app-node-platform.js"
 import { StepFailedError } from "../error.js"
@@ -45,6 +46,8 @@ import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 
 const MAX_MEDIA_RECOVERIES = 4
+const UNREAD_INPUT_NOTICE =
+  "Not run: the user sent a new message while you were working. You will read it in your next step. Do not repeat this call until you have read it and know whether it still applies."
 
 const MAX_STEPS_PROMPT =
   "This is your last step: tools won't run. Reply with what you did, what's left, and what to do next."
@@ -232,7 +235,9 @@ const layer = Layer.effect(
                       onlyIfMissing: true,
                     })
                   if (promoted > 0) step = 1
-                  return { _tag: "Ready" as const, context: yield* loadContext(selected) }
+                  // Steers still pending here wait behind a control on purpose; only later arrivals are unread.
+                  const parked = yield* SessionInbox.steeredUserIDs(db, sessionID)
+                  return { _tag: "Ready" as const, context: yield* loadContext(selected), parked }
                 }),
               )
               if (ready) return ready
@@ -244,7 +249,7 @@ const layer = Layer.effect(
       while (true) {
         const next = yield* advanceToStep()
         if (next._tag !== "Ready") return next
-        const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason).pipe(
+        const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason, next.parked).pipe(
           Effect.provideService(SessionInbox.OutputRevision, outputRevision),
         )
         step++
@@ -284,6 +289,7 @@ const layer = Layer.effect(
       step: number,
       interruption: DrainInput["interruption"],
       stopReason: DrainInput["stopReason"],
+      parked: ReadonlySet<SessionMessage.ID>,
     ) {
       const sessionID = first.session.id
       let assistantMessageID = SessionMessage.ID.create()
@@ -373,7 +379,16 @@ const layer = Layer.effect(
             prepared: {
               ...prepared,
               // A tool call can arrive during a reload; its permission check reads the session's agent.
-              executeTool: (call) => plugins.awaitActivation.pipe(Effect.andThen(prepared.executeTool(call))),
+              executeTool: (call) =>
+                plugins.awaitActivation.pipe(
+                  Effect.andThen(SessionInbox.steeredUserIDs(db, sessionID)),
+                  // A user message that arrived while the model was answering supersedes the tool calls it planned.
+                  Effect.flatMap((steered) =>
+                    [...steered].some((id) => !parked.has(id))
+                      ? new Tool.Error({ message: UNREAD_INPUT_NOTICE })
+                      : prepared.executeTool(call),
+                  ),
+                ),
             },
             ...(endsTurnTool === undefined ? {} : { endsTurnTool }),
             ...(stepLimitReached ? { lastStep: true } : {}),

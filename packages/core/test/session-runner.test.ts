@@ -3217,6 +3217,50 @@ describe("SessionRunnerLLM", () => {
     expect(yield* s.inbox).toEqual([])
   })
 
+  scenario("does not run a tool call the model planned before a steer arrived", function* (s) {
+    yield* s.llm.push(
+      TestLLM.toolCall("call-send", "echo", { text: "send the email" }),
+      TestLLM.text("Replanned", "text-replanned"),
+    )
+    yield* s.admit("Send the email")
+    const active = yield* s.resumePaused
+    yield* s.admit("STEER_CORRECTION")
+    yield* active.finish
+
+    expect(s.executions).toEqual([])
+    expect(s.requests).toHaveLength(2)
+    expect(JSON.stringify(s.requests[1].messages)).toContain("Not run: the user sent a new message")
+    expect(userTexts(s.requests[1]).at(-1)).toBe("STEER_CORRECTION")
+    expect(yield* s.inbox).toEqual([])
+  })
+
+  scenario("runs a tool call when the steer was already read", function* (s) {
+    yield* s.llm.push(
+      TestLLM.toolCall("call-send", "echo", { text: "send the email" }),
+      TestLLM.text("Sent", "text-sent"),
+    )
+    yield* s.admit("Send the email")
+    yield* s.admit("STEER_BEFORE")
+    yield* s.resume
+
+    expect(s.executions).toEqual(["send the email"])
+    expect(JSON.stringify(s.requests[1].messages)).not.toContain("Not run: the user sent a new message")
+  })
+
+  scenario("runs a tool call when only queued input arrived", function* (s) {
+    yield* s.llm.push(
+      TestLLM.toolCall("call-send", "echo", { text: "send the email" }),
+      TestLLM.text("Sent", "text-sent"),
+      TestLLM.text("Handled queue", "text-queue"),
+    )
+    yield* s.admit("Send the email")
+    const active = yield* s.resumePaused
+    yield* s.session.prompt({ sessionID, text: "Queued for later", delivery: "queue", resume: false })
+    yield* active.finish
+
+    expect(s.executions).toEqual(["send the email"])
+  })
+
   scenario("rechecks compaction admitted during boundary context preparation", function* (s) {
     yield* s.runPrompt("Earlier work")
     yield* s.admit("STEER_A")
@@ -7047,7 +7091,8 @@ describe("SessionRunnerLLM", () => {
       role: "assistant",
       content: [{ type: "text", text: expect.stringContaining("last step") }],
     })
-    expect(s.executions).toEqual(["before", "after"])
+    // The first call was planned before "Change direction" arrived, so it is refused; the second was planned after.
+    expect(s.executions).toEqual(["after"])
   })
 
   scenario("projects provider errors as terminal assistant step failures", function* (s) {
