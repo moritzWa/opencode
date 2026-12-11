@@ -1,6 +1,6 @@
 export * as SessionWatchdog from "./watchdog.js"
 
-import { AIError, TimeoutError, TransportError } from "@opencode/ai/effect"
+import { AIError } from "@opencode/ai/effect"
 import { Clock, Effect } from "effect"
 
 export interface Activity {
@@ -27,7 +27,7 @@ export const watch = (activity: Activity, limit = timeout()) =>
       tick = now
       if (asleep >= SUSPENDED_MS && activity.tools === 0)
         return yield* new AIError({
-          reason: new TransportError({
+          reason: new AIError.Network({
             message: `The computer slept for ${Math.round(asleep / 60_000)} minutes during the provider response; reconnecting.`,
             transport: "http",
             operation: "read",
@@ -39,9 +39,11 @@ export const watch = (activity: Activity, limit = timeout()) =>
       if (activity.tools > 0) activity.at = now
       if (now - activity.at < limit) continue
       return yield* new AIError({
-        reason: new TimeoutError({
+        reason: new AIError.Timeout({
           message: `No response from the provider for ${limit}ms. The step was stopped; send a message to retry.`,
+          scope: "chunk",
           timeoutMs: limit,
+          operation: "read",
         }),
       })
     }

@@ -3,15 +3,11 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { isolatedEnv } from "./fixture/environment"
-import { tmpdir } from "./fixture/tmpdir"
+import { renderHelp } from "./fixture/help"
 
 describe("debug paths command", () => {
   test("is included in troubleshooting help", async () => {
-    await using root = await tmpdir()
-    const [debug, paths] = await Promise.all([
-      cli(["debug", "--help"], root.path),
-      cli(["debug", "paths", "--help"], root.path),
-    ])
+    const [debug, paths] = await Promise.all([renderHelp(["debug", "--help"]), renderHelp(["debug", "paths", "--help"])])
 
     expect(debug.exitCode).toBe(0)
     expect(debug.stdout).toContain("paths")

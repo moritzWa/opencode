@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import path from "node:path"
 import { SqliteClient } from "@effect/sql-sqlite-bun"
 import { sql } from "drizzle-orm"
-import { Effect, Layer, Logger } from "effect"
+import { Effect, Layer, Logger, Result } from "effect"
 import type { Scope } from "effect"
 import type { SqlClient } from "effect/sql"
 import { Global } from "@opencode/util/global"
@@ -19,6 +19,8 @@ import migration, {
 import { Integration } from "@opencode/core/integration"
 import { McpIdentity } from "@opencode/core/mcp/identity"
 import { McpOAuth } from "@opencode/core/mcp/oauth"
+import { McpTarget } from "@opencode/core/mcp/target"
+import { Mcp } from "@opencode/schema/mcp"
 import { tmpdir } from "./fixture/tmpdir"
 
 const makeDb = EffectDrizzleSqlite.makeWithDefaults()
@@ -107,7 +109,7 @@ describe("legacy MCP credential migration", () => {
             const credentials = yield* Credential.Service
             const credential = (yield* credentials.list(Integration.ID.make(McpIdentity.id("slack", url)))).at(-1)
             const provider = yield* McpOAuth.connectProvider({
-              config: { type: "remote", url },
+              target: Result.getOrThrow(McpTarget.remote("slack", new Mcp.RemoteConfig({ type: "remote", url }))),
               server: "slack",
               credential,
             })
@@ -165,7 +167,7 @@ describe("legacy MCP credential migration", () => {
               const credentials = yield* Credential.Service
               const credential = (yield* credentials.list(Integration.ID.make(McpIdentity.id(name, serverUrl)))).at(-1)
               const provider = yield* McpOAuth.connectProvider({
-                config: { type: "remote", url: serverUrl },
+                target: Result.getOrThrow(McpTarget.remote(name, new Mcp.RemoteConfig({ type: "remote", url: serverUrl }))),
                 server: name,
                 credential,
               })

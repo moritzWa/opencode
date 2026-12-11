@@ -33,7 +33,7 @@ const LegacyEntry = Schema.Struct({
 const decodeFile = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)))
 const decodeEntry = Schema.decodeUnknownOption(LegacyEntry)
 
-const migration: DatabaseMigration.Migration = {
+const migration: DatabaseMigration.Imperative = {
   id: "20261017223000_import_legacy_mcp_credentials",
   up(tx) {
     return Effect.gen(function* () {
@@ -45,7 +45,7 @@ const migration: DatabaseMigration.Migration = {
 export default migration
 
 /** Run in a transaction to retry a file copied after its one-shot migration already completed. */
-export function importLegacyMcpCredentials(tx: Parameters<DatabaseMigration.Migration["up"]>[0], filepath: string) {
+export function importLegacyMcpCredentials(tx: Parameters<DatabaseMigration.Imperative["up"]>[0], filepath: string) {
   return Effect.gen(function* () {
     const result = { imported: 0, existing: 0, skipped: 0 }
     const content = yield* Effect.tryPromise({

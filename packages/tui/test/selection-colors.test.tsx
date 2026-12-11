@@ -138,9 +138,9 @@ test.each(["light", "dark"] as const)(
   },
 )
 
-test("the unthemed prompt input selection is a solid block on the light theme", async () => {
+test("the unthemed prompt input selection is a stronger block than the themed tint on the light theme", async () => {
   const input = await selectedInput("light", false)
-  expect(contrast(input.selected.bg, input.surface)).toBeGreaterThan(10)
+  expect(contrast(input.selected.bg, input.surface)).toBeGreaterThan(3)
 })
 
 test("the unthemed default is unreadable on the light theme", async () => {

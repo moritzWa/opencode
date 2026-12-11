@@ -19,7 +19,8 @@ import { Global } from "@opencode/util/global"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Context, Deferred, Effect, Layer } from "effect"
 import { HttpServer } from "effect/http"
-import { LanguageModel } from "../../ai/src"
+import { Secret } from "../../ai/src"
+import { languageModel } from "../../ai/test/lib/model"
 import { OpenAIChat } from "../../ai/src/protocols/openai-chat"
 import { deltaChunk, finishChunk, toolCallChunk } from "../../ai/test/lib/openai-chunks"
 import { sseEvents } from "../../ai/test/lib/sse"
@@ -53,7 +54,7 @@ it.live("public Promise generation unwraps objects and aborts a pending provider
             if (calls === 1)
               return new Response(
                 sseEvents(
-                  toolCallChunk("call_result", "generate_object", '{"selected_memories":["memory-a"]}'),
+                  toolCallChunk("call_result", "respond", '{"selected_memories":["memory-a"]}'),
                   finishChunk("tool_calls"),
                 ),
                 { headers: { "content-type": "text/event-stream" } },
@@ -80,10 +81,11 @@ it.live("public Promise generation unwraps objects and aborts a pending provider
       (server) => Effect.promise(() => server.stop(true)),
     )
     const model = SessionRunnerModel.resolved(
-      LanguageModel.make({
+      languageModel({
         id: "cancel-model",
         provider: "local-fixture",
-        route: OpenAIChat.route.with({ endpoint: { baseURL: `${provider.url}v1/` } }),
+        api: OpenAIChat.api.with({ baseURL: `${provider.url}v1/`, metadataKey: "openai" }),
+        auth: { type: "key", key: Secret.make("fixture") },
       }),
       {
         capabilities: { tools: true, input: ["text"], output: ["text"] },

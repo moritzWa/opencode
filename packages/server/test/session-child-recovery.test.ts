@@ -18,7 +18,8 @@ import { Global } from "@opencode/util/global"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Context, Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect"
 import { HttpServer } from "effect/http"
-import { LanguageModel } from "../../ai/src"
+import { Secret } from "../../ai/src"
+import { languageModel } from "../../ai/test/lib/model"
 import { OpenAIChat } from "../../ai/src/protocols/openai-chat"
 import { deltaChunk, finishChunk, toolCallChunk } from "../../ai/test/lib/openai-chunks"
 import { sseEvents } from "../../ai/test/lib/sse"
@@ -175,10 +176,11 @@ function scenario(interrupt?: "parent" | "child") {
             resolve: (session) =>
               Effect.succeed(
                 SessionRunnerModel.resolved(
-                  LanguageModel.make({
+                  languageModel({
                     id: session.model?.id ?? "parent-control",
                     provider: "openai",
-                    route: OpenAIChat.route.with({ endpoint: { baseURL: `${provider.url}v1/` } }),
+                    api: OpenAIChat.api.with({ baseURL: `${provider.url}v1/`, metadataKey: "openai" }),
+                    auth: { type: "key", key: Secret.make("fixture") },
                   }),
                   {
                     capabilities: { tools: true, input: ["text"], output: ["text"] },

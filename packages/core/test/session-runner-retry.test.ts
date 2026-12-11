@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { AIError, ProviderInternalError, TransportError, UnknownProviderError } from "@opencode/ai/effect"
+import { AIError, HttpContext } from "@opencode/ai/effect"
 import { ModelRetry } from "@opencode/core/model-retry"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
@@ -12,11 +12,11 @@ import { TestClock } from "effect/testing"
 import { it } from "./lib/effect"
 
 const timeout = new AIError({
-  reason: new TransportError({ message: "Timed out", transport: "http", operation: "request", code: "Timeout" }),
+  reason: new AIError.Timeout({ message: "Timed out", operation: "request" }),
 })
-const internal = new AIError({ reason: new ProviderInternalError({ message: "internal" }) })
+const internal = new AIError({ reason: new AIError.Provider({ problem: "internal", message: "internal" }) })
 const dnsFailure = new AIError({
-  reason: new TransportError({
+  reason: new AIError.Network({
     message: "getaddrinfo ENOTFOUND opencode.ai",
     transport: "http",
     operation: "request",
@@ -25,11 +25,19 @@ const dnsFailure = new AIError({
   }),
 })
 const refused = new AIError({
-  reason: new TransportError({
+  reason: new AIError.Network({
     message: "Unable to connect",
     transport: "http",
     operation: "request",
     code: "ECONNREFUSED",
+  }),
+})
+const certificate = new AIError({
+  reason: new AIError.Network({
+    message: "DEPTH_ZERO_SELF_SIGNED_CERT: self signed certificate",
+    transport: "http",
+    operation: "request",
+    code: "DEPTH_ZERO_SELF_SIGNED_CERT",
   }),
 })
 
@@ -39,7 +47,7 @@ const input = (cause: AIError) => ({
   agent: Agent.ID.make("build"),
   model: Model.Ref.make({ id: Model.ID.make("model"), providerID: Provider.ID.make("provider") }),
   hook: () => Effect.void,
-  retry: SessionRunnerRetry.isRetryable(cause),
+  retry: cause.isRetryable,
 })
 
 // Decisions for `count` consecutive failures of the same cause within one step.
@@ -73,7 +81,8 @@ describe("SessionRunnerRetry.policy", () => {
   it.effect("recognizes native network codes beneath provider wrappers", () =>
     Effect.gen(function* () {
       const wrapped = new AIError({
-        reason: new UnknownProviderError({
+        reason: new AIError.Provider({
+          problem: "unknown",
           message: "provider request failed",
           cause: { cause: { cause: { code: "ECONNRESET" } } },
         }),
@@ -85,7 +94,8 @@ describe("SessionRunnerRetry.policy", () => {
   it.effect("waits out network outages a local proxy reports with the upstream's code", () =>
     Effect.gen(function* () {
       const proxied = new AIError({
-        reason: new ProviderInternalError({
+        reason: new AIError.Provider({
+          problem: "internal",
           message: "Claude subscription upstream_network: ENOTFOUND",
           body: JSON.stringify({ type: "error", error: { type: "subscription.upstream_network", code: "ENOTFOUND" } }),
         }),
@@ -126,6 +136,14 @@ describe("SessionRunnerRetry.policy", () => {
     }),
   )
 
+  it.effect("doesn't retry a certificate failure even when the transport marks it retryable", () =>
+    Effect.gen(function* () {
+      expect(certificate.isRetryable).toBe(true)
+      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
+      expect((yield* policy({ ...input(certificate), retry: true })).retry).toBe(false)
+    }),
+  )
+
   it.effect("doesn't spend the general allowance on an unreachable host", () =>
     Effect.gen(function* () {
       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
@@ -142,11 +160,28 @@ describe("ModelRetry.retryOneShot", () => {
     Effect.gen(function* () {
       let calls = 0
       const cutOff = new AIError({
-        reason: new TransportError({
+        reason: new AIError.Network({
           message: "Network is down",
           transport: "http",
           operation: "read",
           code: "ENETDOWN",
+        }),
+      })
+      yield* ModelRetry.retryOneShot(Effect.suspend(() => (calls++, Effect.fail(cutOff)))).pipe(Effect.flip)
+      expect(calls).toBe(1)
+    }),
+  )
+
+  it.effect("doesn't replay a call cut off after a successful response that said to retry", () =>
+    Effect.gen(function* () {
+      let calls = 0
+      const cutOff = new AIError({
+        reason: new AIError.Network({
+          message: "Connection lost while reading the response: ECONNRESET",
+          transport: "http",
+          operation: "read",
+          code: "ECONNRESET",
+          http: new HttpContext({ url: "https://example.com", status: 200, headers: { "x-should-retry": "true" } }),
         }),
       })
       yield* ModelRetry.retryOneShot(Effect.suspend(() => (calls++, Effect.fail(cutOff)))).pipe(Effect.flip)
@@ -162,5 +197,9 @@ describe("toSessionError", () => {
       message: "Can't reach opencode.ai. Check the network connection. (getaddrinfo ENOTFOUND opencode.ai)",
     })
     expect(toSessionError(refused)).toEqual({ type: "provider.transport", message: "Unable to connect" })
+  })
+
+  test("explains the stale trust store on a certificate failure", () => {
+    expect(toSessionError(certificate).message).toContain("opencode service restart")
   })
 })

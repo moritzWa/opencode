@@ -34,7 +34,7 @@ test.each([100, 44])("find, exact occurrence navigation, and real source anchors
   await using setup = await createAppFixture({
     width,
     args: { sessionID: session.id },
-    config: { animations: false, tabs: { mode: "off" }, keybinds: { "session.search": "f6" } },
+    config: { animations: false, tabs: { mode: "off" }, keybinds: { "session.find": "f6" }, experimental: { "session-find": true } },
     fetch: (url) => {
       if (url.pathname === `/api/session/${session.id}`) return json({ data: session })
       if (url.pathname === `/api/session/${session.id}/message`)
@@ -61,15 +61,15 @@ test.each([100, 44])("find, exact occurrence navigation, and real source anchors
   setup.mockInput.pressKey("F6")
   await setup.waitForFrame(() => setup.renderer.currentFocusedRenderable instanceof InputRenderable)
   await setup.mockInput.typeText("needle")
-  await setup.waitForFrame((frame) => frame.includes("1/4"))
+  await setup.waitForFrame((frame) => frame.includes("Find · 1 of 4"))
   setup.mockInput.pressEnter()
-  await setup.waitForFrame((frame) => frame.includes("2/4"))
+  await setup.waitForFrame((frame) => frame.includes("Find · 2 of 4"))
   setup.mockInput.pressEnter()
-  await setup.waitForFrame((frame) => frame.includes("3/4"))
+  await setup.waitForFrame((frame) => frame.includes("Find · 3 of 4"))
   setup.mockInput.pressArrow("up")
-  await setup.waitForFrame((frame) => frame.includes("2/4"))
+  await setup.waitForFrame((frame) => frame.includes("Find · 2 of 4"))
   setup.mockInput.pressEscape()
-  await setup.waitForFrame((frame) => !frame.includes("2/4"))
+  await setup.waitForFrame((frame) => !frame.includes("Find · 2 of 4"))
 })
 
 test.each([true, false])("double Escape restores the submitted prompt only when accepted=%s", async (accepted) => {
@@ -141,8 +141,8 @@ test("targeted commands and cross-directory selection affect only the matching a
     if (url.pathname.endsWith("/inbox")) return json({ data: [] })
     return undefined
   }
-  await using first = await createAppFixture({ clientID: "first", args: { sessionID: session.id }, config: { animations: false, tabs: { mode: "off" } }, fetch })
-  await using second = await createAppFixture({ clientID: "second", args: { sessionID: session.id }, config: { animations: false, tabs: { mode: "off" } }, fetch })
+  await using first = await createAppFixture({ clientID: "first", args: { sessionID: session.id }, config: { animations: false, tabs: { mode: "off" }, experimental: { "session-find": true } }, fetch })
+  await using second = await createAppFixture({ clientID: "second", args: { sessionID: session.id }, config: { animations: false, tabs: { mode: "off" }, experimental: { "session-find": true } }, fetch })
   await Promise.all([first.ready, second.ready])
   await waitForHighlightedFrame(first, (frame) => frame.includes("filled list"))
   await waitForHighlightedFrame(second, (frame) => frame.includes("filled list"))
@@ -150,13 +150,13 @@ test("targeted commands and cross-directory selection affect only the matching a
     id: "evt_target_command",
     created: 1,
     type: "tui.command.execute" as const,
-    data: { command: "session.search", client: "first" },
+    data: { command: "session.find", client: "first" },
   }
   first.events.emit(command)
   second.events.emit(command)
-  await first.waitForFrame((frame) => frame.includes("Search messages"))
+  await first.waitForFrame((frame) => frame.includes("Find in session..."))
   await second.renderOnce()
-  expect(second.captureCharFrame()).not.toContain("Search messages")
+  expect(second.captureCharFrame()).not.toContain("Find in session...")
   const select = {
     id: "evt_target_select",
     created: 2,
