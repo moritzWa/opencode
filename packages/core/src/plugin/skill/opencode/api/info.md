@@ -8,4 +8,4 @@ Returns: `ServerInfo`
 
 ## Types
 
-- `ServerInfo`: `{ version: string; pid: number; hostname?: string; urls: string[]; paths: { tmp }; capabilities?: { persistentPty, tuiSessionSelect, tuiExecuteCommand } }`
+- `ServerInfo`: `{ version: string; pid: number; hostname?: string; urls: string[]; paths: { tmp }; capabilities?: { persistentPty, transactionalHandoff, tuiSessionSelect, tuiExecuteCommand } }`
