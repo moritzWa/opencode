@@ -7,6 +7,18 @@ import { accelerate } from "./fixture/service-timing"
 const ensure = accelerate(Service.ensure)
 const stop = accelerate(Service.stop)
 
+test("safe stop rejects an older source before making a destructive handoff request", async () => {
+  await using fixture = await serviceFixture()
+  const source = fixture.spawn("handoff-legacy")
+  await fixture.waitForFile()
+  await expect(Service.stop({ file: fixture.registration, safe: true, expectedPID: source.pid })).rejects.toThrow(
+    "does not support transactional handoff",
+  )
+  expect(await Bun.file(fixture.registration + ".handoff-attempt").exists()).toBe(false)
+  expect(await Bun.file(fixture.registration + ".shutdown-request").exists()).toBe(false)
+  expect(source.exitCode).toBeNull()
+})
+
 test("safe stop fails closed when handoff preparation fails", async () => {
   await using fixture = await serviceFixture()
   const server = fixture.spawn("handoff-broken")

@@ -1,5 +1,6 @@
 import { NodeFileSystem } from "@effect/platform-node"
-import { Service } from "@opencode/client/effect/service"
+import { Service, type Info } from "@opencode/client/effect/service"
+import { RestartRecovery } from "@opencode/util/restart-recovery"
 import { expect, test } from "bun:test"
 import { Effect, Schema } from "effect"
 import fs from "node:fs/promises"
@@ -171,14 +172,140 @@ serviceTest(
     await exited(before.pid)
     await cli(home, ...args)
     expect((await settled(home)).pid).toBe(successor.pid)
-    const ledger = await Bun.file(path.join(home.root, "state", "opencode", "restart-recovery.json")).json()
+    const ledger = await until(async () => {
+      const ledger = await Bun.file(
+        RestartRecovery.filename(path.join(home.root, "state", "opencode"), home.registration, "safe-retry"),
+      ).json()
+      return ledger.complete ? ledger : undefined
+    })
     expect(ledger).toMatchObject({ complete: true, sourcePID: before.pid, scope: { id: "safe-retry" }, losses: {} })
+    await fs.writeFile(scope, JSON.stringify({ version: 1, id: "second-safe-operation", sessions: [] }))
+    await cli(
+      home,
+      "service",
+      "restart",
+      "--safe",
+      "--service-file",
+      home.registration,
+      "--expected-pid",
+      String(successor.pid),
+      "--recovery-scope",
+      scope,
+    )
+    const second = await settled(home)
+    expect(second.pid).not.toBe(successor.pid)
+    const secondLedger = await until(async () => {
+      const value = await Bun.file(
+        RestartRecovery.filename(path.join(home.root, "state", "opencode"), home.registration, "second-safe-operation"),
+      ).json()
+      return value.complete ? value : undefined
+    })
+    expect(secondLedger.owner).toEqual({ id: second.id, pid: second.pid })
     await Effect.runPromise(Service.stop({ file: home.registration }).pipe(Effect.provide(NodeFileSystem.layer)))
   },
   120_000,
 )
 
 type Snapshot = Awaited<ReturnType<typeof snapshot>>
+
+serviceTest(
+  "safe restart preserves the source's dynamic endpoint instead of its different saved port",
+  async () => {
+    await using home = await serviceHome()
+    const port = await availablePort()
+    const source = Bun.spawn([process.execPath, home.entry, "serve", "--service", "--port", String(port)], {
+      env: home.env,
+      stdout: "ignore",
+      stderr: "ignore",
+    })
+    const before = await settled({ ...home, port })
+    const url = (await Bun.file(home.registration).json()).url
+    expect(new URL(url).port).toBe(String(port))
+    expect(port).not.toBe(home.port)
+    await cli(
+      home,
+      "service",
+      "restart",
+      "--safe",
+      "--service-file",
+      home.registration,
+      "--expected-pid",
+      String(before.pid),
+    )
+    const after = await Bun.file(home.registration).json()
+    expect(after.pid).not.toBe(before.pid)
+    expect((await Bun.file(home.registration).json()).url).toBe(url)
+    expect(
+      (
+        await Effect.runPromise(
+          Service.discover({ file: home.registration }).pipe(Effect.provide(NodeFileSystem.layer)),
+        )
+      )?.url,
+    ).toBe(url)
+    expect((await Bun.file(path.join(home.root, "config", "service-local.json")).json()).port).toBe(home.port)
+    await source.exited
+    await Effect.runPromise(Service.stop({ file: home.registration }).pipe(Effect.provide(NodeFileSystem.layer)))
+  },
+  120_000,
+)
+
+serviceTest(
+  "two safe restarts sharing state claim only their exact registration's operation",
+  async () => {
+    await using home = await serviceHome()
+    const registrations = [home.registration, path.join(path.dirname(home.registration), "second.json")]
+    const sources: Array<{ child: Bun.Subprocess; file: string; info: Info }> = []
+    for (const file of registrations) {
+      const port = await availablePort()
+      const log = path.join(home.root, `${path.basename(file)}.log`)
+      const child = Bun.spawn([process.execPath, home.entry, "serve", "--service", "--port", String(port)], {
+        env: { ...home.env, OPENCODE_SERVICE_FILE: file },
+        stdout: Bun.file(log),
+        stderr: Bun.file(log),
+      })
+      await until(() => Effect.runPromise(Service.discover({ file }).pipe(Effect.provide(NodeFileSystem.layer)))).catch(
+        async (error) => {
+          throw new Error(`${error}; exit=${child.exitCode}; ${await Bun.file(log).text()}`)
+        },
+      )
+      sources.push({ child, file, info: await Bun.file(file).json() })
+    }
+    const scope = path.join(home.root, "parallel-scope.json")
+    await fs.writeFile(scope, JSON.stringify({ version: 1, id: "parallel", sessions: [] }))
+    await Promise.all(
+      sources.map((source) =>
+        cli(
+          home,
+          "service",
+          "restart",
+          "--safe",
+          "--service-file",
+          source.file,
+          "--expected-pid",
+          String(source.info.pid),
+          "--recovery-scope",
+          scope,
+        ),
+      ),
+    )
+    for (const source of sources) {
+      const ledger = await until(async () => {
+        const value = await Bun.file(
+          RestartRecovery.filename(path.join(home.root, "state", "opencode"), source.file, "parallel"),
+        ).json()
+        return value.complete ? value : undefined
+      })
+      const successor = await Bun.file(source.file).json()
+      expect(ledger.sourcePID).toBe(source.info.pid)
+      expect(ledger.owner).toEqual({ id: successor.id, pid: successor.pid })
+      expect(successor.url).toBe(source.info.url)
+      expect(successor.pid).not.toBe(source.info.pid)
+      await source.child.exited
+      await Effect.runPromise(Service.stop({ file: source.file }).pipe(Effect.provide(NodeFileSystem.layer)))
+    }
+  },
+  120_000,
+)
 
 serviceTest(
   "a safe restart retry finishes startup after its source already stopped",
@@ -190,8 +317,10 @@ serviceTest(
     const scope = { version: 1, id: "stopped-source", sessions: [] }
     const input = path.join(home.root, "scope.json")
     await fs.writeFile(input, JSON.stringify(scope), { mode: 0o600 })
+    const ledgerFile = RestartRecovery.filename(path.join(home.root, "state", "opencode"), home.registration, scope.id)
+    await fs.mkdir(path.dirname(ledgerFile), { recursive: true })
     await fs.writeFile(
-      path.join(home.root, "state", "opencode", "restart-recovery.json"),
+      ledgerFile,
       JSON.stringify({
         scope,
         sourcePID: source.pid,

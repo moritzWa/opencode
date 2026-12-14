@@ -4,6 +4,7 @@ import { NodeServices } from "@effect/platform-node"
 import { Service } from "@opencode/client/effect/service"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
+import { RestartRecovery } from "@opencode/util/restart-recovery"
 import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_VERSION } from "./version"
 import { AppProcess } from "@opencode/util/process"
 import { randomBytes, randomUUID } from "node:crypto"
@@ -174,6 +175,11 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
             },
         transform,
         () => remote.urls,
+      ).pipe(
+        Effect.provideService(
+          RestartRecovery.Current,
+          registrationFile ? { file: registrationFile, id: instanceID, pid: process.pid } : undefined,
+        ),
       )
       const server = yield* launch.pipe(
         Effect.catch((error) => {

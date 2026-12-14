@@ -45,7 +45,7 @@ export class WriteError extends Schema.TaggedError<WriteError>()("CodeModeSnapsh
 export interface Interface {
   /**
    * A failed write leaves no snapshot behind. `CodeModeTool.suspend` writes after the program has suspended, so there a
-   * failed write means the run is gone, not still running.
+   * failed write leaves no durable run. Transactional handoffs retain the suspended image in memory for rollback.
    */
   readonly write: (runID: string, header: Header, bytes: Uint8Array) => Effect.Effect<void, TooLargeError | WriteError>
   /** A missing or unreadable snapshot is none; a damaged one is deleted before returning none. */

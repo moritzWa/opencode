@@ -290,9 +290,10 @@ type LiveRun = {
   readonly state: () => RunState
   /** Set while a suspend saves the run; done once the save ended, whether or not it wrote a snapshot. */
   saving?: Deferred.Deferred<void>
+  transactional?: boolean
 }
 
-/** A run whose snapshot was written for the next server, kept so a failed handoff can still cancel it. */
+/** A saved run: transactional handoffs keep the original waiter and an in-memory rollback image. */
 type SavedRun = {
   readonly status: "saved"
   readonly sessionID: SessionSchema.ID
@@ -300,6 +301,8 @@ type SavedRun = {
   readonly cancel: Effect.Effect<void>
   /** A job waiting for a failed handoff to release it; see `parkSaved`. */
   release?: Deferred.Deferred<void>
+  rollback?: Deferred.Deferred<void>
+  memory?: Resumable
 }
 
 type RunEntry = LiveRun | SavedRun
@@ -493,11 +496,12 @@ export const discard = (input: {
  */
 export const suspend: (
   runID: string,
+  transactional?: boolean,
 ) => Effect.Effect<
   boolean,
   InstanceType<typeof CodeMode.SuspendError> | CodeModeSnapshots.TooLargeError | CodeModeSnapshots.WriteError,
   CodeModeSnapshots.Service
-> = Effect.fn("CodeModeTool.suspend")(function* (runID: string) {
+> = Effect.fn("CodeModeTool.suspend")(function* (runID: string, transactional = false) {
   const run = runs.get(runID)
   if (run?.status !== "live" || run.saving !== undefined) return false
   const program = run.program
@@ -515,7 +519,10 @@ export const suspend: (
   const saved = yield* Effect.uninterruptible(
     Effect.gen(function* () {
       // Set on every live sibling sharing this REPL entry before the run stops so join() never discards one early.
-      for (const [, entry] of group) entry.saving = saving
+      for (const [, entry] of group) {
+        entry.saving = saving
+        entry.transactional = transactional
+      }
       // Fails while the state still reaches a fetch response with a live body, which a resumed run would find lost; the
       // run then ends interrupted at the restart instead.
       const outcome = yield* program.suspend()
@@ -524,20 +531,49 @@ export const suspend: (
       const suspendedSession = outcome.state.header.session?.suspended === true
       const isReplGroup = group.length > 1 && suspendedSession
       const targets = isReplGroup ? group.filter(([id]) => outcome.state.header.session?.runIds?.includes(id)) : group
+      const retained = new Map(
+        (transactional ? targets : []).map(([id, entry]) => {
+          const state = entry.state()
+          return [
+            id,
+            {
+              status: "saved" as const,
+              sessionID: entry.sessionID,
+              cancel: entry.cancel,
+              rollback: Deferred.makeUnsafe<void>(),
+              memory: {
+                saved: {
+                  header: {
+                    fingerprint: version,
+                    runID: id,
+                    sessionID: entry.sessionID,
+                    state: Schema.encodeSync(RunState)(state) as Schema.Json,
+                    repl: suspendedSession,
+                  },
+                  bytes,
+                },
+                state,
+              },
+            },
+          ] as const
+        }),
+      )
       const writtenRuns: Array<readonly [string, LiveRun]> = []
       let failed = false
       for (const [id, entry] of targets) {
         const written = yield* Effect.exit(
-          store.write(
-            id,
-            {
-              fingerprint: version,
-              runID: id,
-              sessionID: entry.sessionID,
-              state: Schema.encodeSync(RunState)(entry.state()) as Schema.Json,
-              repl: suspendedSession,
-            },
-            bytes,
+          Effect.suspend(() =>
+            store.write(
+              id,
+              {
+                fingerprint: version,
+                runID: id,
+                sessionID: entry.sessionID,
+                state: Schema.encodeSync(RunState)(entry.state()) as Schema.Json,
+                repl: suspendedSession,
+              },
+              bytes,
+            ),
           ),
         )
         if (Exit.isSuccess(written)) {
@@ -545,6 +581,12 @@ export const suspend: (
           continue
         }
         failed = true
+        if (transactional) {
+          for (const [id] of writtenRuns) yield* store.remove(id).pipe(Effect.ignoreCause)
+          for (const [id, saved] of retained) runs.set(id, saved)
+          yield* Deferred.succeed(saving, undefined)
+          return yield* Effect.failCause(written.cause)
+        }
         break
       }
       if (failed) {
@@ -555,7 +597,7 @@ export const suspend: (
       }
       let primarySaved = false
       for (const [id, entry] of writtenRuns) {
-        runs.set(id, { status: "saved", sessionID: entry.sessionID, cancel: entry.cancel })
+        runs.set(id, retained.get(id) ?? { status: "saved", sessionID: entry.sessionID, cancel: entry.cancel })
         forget(id, entry)
         if (id === runID) primarySaved = true
       }
@@ -595,6 +637,24 @@ export const suspendAll: Effect.Effect<boolean> = Effect.gen(function* () {
   return candidates.length > 0
 })
 
+/** A failed prepare keeps the original tool/job waiter pending and can resume even if persistence failed. */
+export const prepareHandoff = Effect.gen(function* () {
+  const store = yield* Effect.serviceOption(CodeModeSnapshots.Service)
+  if (Option.isNone(store)) return false
+  const candidates = Array.from(runs).filter(([, run]) => run.status === "live" && run.full)
+  yield* Effect.forEach(
+    candidates,
+    ([id]) => suspend(id, true).pipe(Effect.provideService(CodeModeSnapshots.Service, store.value)),
+    { concurrency: "unbounded" },
+  ).pipe(Effect.orDie)
+  return candidates.length > 0
+})
+
+export const rollbackHandoff = Effect.gen(function* () {
+  for (const run of runs.values())
+    if (run.status === "saved" && run.rollback) yield* Deferred.succeed(run.rollback, undefined)
+})
+
 /** Parks a saved script's job until a failed handoff releases it to settle cancelled. */
 export const parkSaved = (runID: string): Effect.Effect<void> => {
   const saved = runs.get(runID)
@@ -607,6 +667,7 @@ export const parkSaved = (runID: string): Effect.Effect<void> => {
 export const discardSaved: Effect.Effect<void> = Effect.gen(function* () {
   const saved = Array.from(runs.values()).filter((run): run is SavedRun => run.status === "saved")
   yield* Effect.forEach(saved, (run) => run.cancel.pipe(Effect.ignoreCause), { concurrency: "unbounded" })
+  for (const run of saved) if (run.rollback) yield* Deferred.succeed(run.rollback, undefined)
   yield* Effect.forEach(
     saved.flatMap((run) => (run.release === undefined ? [] : [run.release])),
     (release) => Deferred.succeed(release, undefined),
@@ -921,7 +982,7 @@ export const create = (options: {
       return local
     })
 
-  const join = (runID: string, local: LiveRun, data: RunData): Effect.Effect<Settled, Error> =>
+  const join = (runID: string, local: LiveRun, data: RunData, context: ToolContext): Effect.Effect<Settled, Error> =>
     Effect.flatMap(Fiber.await(local.fiber), (exit) =>
       Effect.gen(function* () {
         if (Exit.isSuccess(exit) && exit.value === undefined) {
@@ -930,6 +991,13 @@ export const create = (options: {
           // Suspended into the store: this waiter ends, and its cancel leaves the snapshot for a later wait. A run
           // whose save failed is unsaved, so a cancel ends it like any other.
           if (savedRun(runID)) detached.add(data)
+          const saved = runs.get(runID)
+          if (local.transactional && saved?.status === "saved" && saved.rollback) {
+            yield* Deferred.await(saved.rollback).pipe(Effect.interruptible)
+            if (runs.get(runID) !== saved) return yield* Effect.interrupt
+            detached.delete(data)
+            return yield* waitSaved(data, context, saved.memory).pipe(Effect.interruptible)
+          }
           return yield* Effect.interrupt
         }
         forget(runID, local)
@@ -951,7 +1019,8 @@ export const create = (options: {
         }
       detached.delete(data)
       const local = runs.get(runID)
-      if (local?.status === "live" && local.sessionID === context.sessionID) return yield* join(runID, local, data)
+      if (local?.status === "live" && local.sessionID === context.sessionID)
+        return yield* join(runID, local, data, context)
       const store = yield* Effect.serviceOption(CodeModeSnapshots.Service)
       if (Option.isNone(store)) return yield* lost(runID)
       const saved =
@@ -963,7 +1032,7 @@ export const create = (options: {
       // launching a second copy of the script.
       const resumed = runs.get(runID)
       if (resumed?.status === "live" && resumed.sessionID === context.sessionID)
-        return yield* join(runID, resumed, data)
+        return yield* join(runID, resumed, data, context)
       // Register the resumed run before the snapshot goes, so a restart between the two still finds one of them. It
       // takes the saved entry's place, which is spent along with its snapshot.
       const selected = runExtensions(options.mode)
@@ -989,7 +1058,7 @@ export const create = (options: {
       )
       // The snapshot is spent once resumed; a later suspend saves a new one.
       yield* store.value.remove(runID)
-      return yield* join(runID, launched, data)
+      return yield* join(runID, launched, data, context)
     })
 
   // Stops this run: a script that didn't compile has nothing to stop, and a wait that saw its run suspend keeps
@@ -1541,7 +1610,10 @@ function ranCalls(calls: ReadonlyArray<ExecuteCall>) {
     ...(ran.length > RAN_CALLS_SHOWN ? [`- … ${ran.length - RAN_CALLS_SHOWN} earlier calls`] : []),
     ...ran
       .slice(-RAN_CALLS_SHOWN)
-      .map((call) => `- ${callLine(call, 150)}${call.status === "interrupted" ? " (interrupted; it may have partly run)" : ""}`),
+      .map(
+        (call) =>
+          `- ${callLine(call, 150)}${call.status === "interrupted" ? " (interrupted; it may have partly run)" : ""}`,
+      ),
   ]
 }
 

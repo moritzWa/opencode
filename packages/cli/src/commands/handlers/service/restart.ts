@@ -13,24 +13,42 @@ export default Runtime.handler(
   Effect.fn("cli.service.restart")(function* (input) {
     const configured = yield* ServiceConfig.options()
     const file = Option.match(input.serviceFile, { onNone: () => configured.file, onSome: path.resolve })
-    const options = { ...configured, file, env: { ...configured.env, OPENCODE_SERVICE_FILE: file } }
+    const fs = yield* FileSystem.FileSystem
+    const global = yield* Global.Service
+    if (input.safe) yield* RestartRecovery.lock(global.state, file)
     const expectedPID = Option.getOrUndefined(input.expectedPid)
     if (Option.isSome(input.recoveryScope) && (!input.safe || expectedPID === undefined))
       return yield* Effect.fail(new Error("--recovery-scope requires --safe and --expected-pid"))
-    if (Option.isSome(input.recoveryScope)) {
+    const current = yield* fs.readFileString(file).pipe(Effect.option)
+    const info = Option.isSome(current)
+      ? yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Service.Info))(current.value)
+      : undefined
+    const scope = Option.isSome(input.recoveryScope)
+      ? yield* Schema.decodeUnknownEffect(Schema.fromJsonString(RestartRecovery.Scope))(
+          yield* fs.readFileString(input.recoveryScope.value),
+        )
+      : undefined
+    const previous = scope ? yield* RestartRecovery.read(global.state, file, scope.id) : undefined
+    const source = input.safe ? (previous?.sourceURL ?? info?.url) : undefined
+    const endpoint = source ? new URL(source) : undefined
+    const options = {
+      ...configured,
+      file,
+      env: { ...configured.env, OPENCODE_SERVICE_FILE: file },
+      command: endpoint
+        ? [
+            ...configured.command,
+            "--hostname",
+            endpoint.hostname.replace(/^\[|\]$/g, ""),
+            "--port",
+            endpoint.port || (endpoint.protocol === "https:" ? "443" : "80"),
+          ]
+        : configured.command,
+    }
+    if (scope) {
       if (expectedPID === undefined) return yield* Effect.fail(new Error("Missing expected source PID"))
-      const fs = yield* FileSystem.FileSystem
-      const global = yield* Global.Service
-      const scope = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(RestartRecovery.Scope))(
-        yield* fs.readFileString(input.recoveryScope.value),
-      )
-      const previous = yield* RestartRecovery.read(global.state)
       const retry =
         previous?.scope.id === scope.id && previous.sourcePID === expectedPID && previous.serviceFile === file
-      const current = yield* fs.readFileString(file).pipe(Effect.option)
-      const info = Option.isSome(current)
-        ? yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Service.Info))(current.value)
-        : undefined
       const sourceAlive = yield* Effect.try(() => {
         process.kill(expectedPID, 0)
         return true
@@ -56,6 +74,7 @@ export default Runtime.handler(
           sourceURL: info.url,
           serviceFile: file,
           losses: {},
+          createdAt: Date.now(),
           complete: false,
         })
     }

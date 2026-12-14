@@ -1078,7 +1078,8 @@ export const layer = (options?: Options) =>
 
       return Service.of({
         resumeSuspendedSessions: Effect.gen(function* () {
-          const ledger = yield* RestartRecovery.read(global.state).pipe(
+          const target = yield* RestartRecovery.Current
+          const ledger = yield* (target ? RestartRecovery.claim(global.state, target) : Effect.succeed(undefined)).pipe(
             Effect.provideService(FileSystem.FileSystem, fs),
             Effect.orDie,
           )

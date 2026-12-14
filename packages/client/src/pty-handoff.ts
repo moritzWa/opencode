@@ -20,7 +20,7 @@ const HANDOFF_TIMEOUT = 3_000
  */
 export async function prepare(file: string, info: Info, timeout: number, strict = false) {
   const existing = await read(file)
-  if (existing !== undefined && existing.expiresAt > Date.now() && same(existing.source, info)) return
+  if (!strict && existing !== undefined && existing.expiresAt > Date.now() && same(existing.source, info)) return
   const { OpenCode } = await import("./promise/index.js")
   const client = OpenCode.make({
     baseUrl: info.url,
@@ -29,6 +29,14 @@ export async function prepare(file: string, info: Info, timeout: number, strict 
       auth: info.password === undefined ? undefined : { type: "basic", username: "opencode", password: info.password },
     }),
   })
+  if (strict) {
+    const status = await client.server.info({ signal: AbortSignal.timeout(timeout) })
+    if (status.capabilities?.transactionalHandoff !== true)
+      throw new Error(
+        "The source server does not support transactional handoff. Safe restart refused before touching running work.",
+      )
+  }
+  if (existing !== undefined && existing.expiresAt > Date.now() && same(existing.source, info)) return
   const handoff = await client.experimental.persistentPty
     .handoff({ signal: AbortSignal.timeout(Math.max(timeout, HANDOFF_TIMEOUT)) })
     .then(parse)

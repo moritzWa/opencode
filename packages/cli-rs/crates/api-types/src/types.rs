@@ -14,6 +14,8 @@ pub struct ServerInfoPaths {
 pub struct ServerInfoCapabilities {
     #[serde(rename = "persistentPty", default, skip_serializing_if = "Option::is_none")]
     pub persistent_pty: Option<bool>,
+    #[serde(rename = "transactionalHandoff", default, skip_serializing_if = "Option::is_none")]
+    pub transactional_handoff: Option<bool>,
     #[serde(rename = "tuiSessionSelect", default, skip_serializing_if = "Option::is_none")]
     pub tui_session_select: Option<bool>,
     #[serde(rename = "tuiExecuteCommand", default, skip_serializing_if = "Option::is_none")]

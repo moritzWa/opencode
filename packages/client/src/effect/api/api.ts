@@ -60,6 +60,7 @@ export type ServerInfoOutput = {
   readonly capabilities?:
     | {
         readonly persistentPty?: boolean | undefined
+        readonly transactionalHandoff?: boolean | undefined
         readonly tuiSessionSelect?: boolean | undefined
         readonly tuiExecuteCommand?: boolean | undefined
       }
