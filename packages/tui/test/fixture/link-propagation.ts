@@ -75,8 +75,10 @@ async function entries() {
 async function opened(count: number) {
   const deadline = Date.now() + 2_000
   while ((await entries()).length < count) {
-    const frame = await setup.waitForFrame(() => true)
-    assert.ok(Date.now() < deadline, `timed out waiting for opener ${count}; frame:\n${frame}`)
+    if (Date.now() >= deadline) {
+      const frame = await setup.waitForFrame(() => true)
+      assert.fail(`timed out waiting for opener ${count}; frame:\n${frame}`)
+    }
     await Bun.sleep(10)
   }
   // The executable records both independent handlers. Leave time for a second
