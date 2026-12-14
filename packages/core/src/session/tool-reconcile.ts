@@ -2,6 +2,8 @@ export * as SessionToolReconcile from "./tool-reconcile.js"
 
 import { SessionToolReconcile } from "@opencode/schema/session-tool-reconcile"
 import { isRecord } from "@opencode/util/record"
+import { FSUtil } from "@opencode/util/fs-util"
+import { Global } from "@opencode/util/global"
 import { and, eq } from "drizzle-orm"
 import { Effect, Option, Schema } from "effect"
 import { isDeepStrictEqual } from "node:util"
@@ -32,15 +34,20 @@ export const requireOrphan = Effect.fn("SessionToolReconcile.requireOrphan")(fun
   request: SessionToolReconcile.Request,
   call: SessionMessage.AssistantTool,
 ) {
-  const shell = yield* Shell.Service
+  const shell = Option.getOrUndefined(yield* Effect.serviceOption(Shell.Service))
+  if (!shell) return yield* new ConflictError({ message: "The saved Session Location cannot inspect shell ownership; operator reconciliation is unavailable." })
   if (yield* shell.byToolCall(request))
     return yield* new ConflictError({ message: "This call has an authoritative shell owner or retained result; let shell restart reconciliation settle it." })
   if (call.state.status !== "running") return
+  const jobs = yield* Job.Service
+  if (typeof call.state.metadata.jobID === "string" && (yield* jobs.get(call.state.metadata.jobID)) !== undefined)
+    return yield* new ConflictError({ message: "This call names a retained background job or result; let its owner reconcile it." })
   const data = call.state.data
   if (data === undefined) return
   if (call.name !== "execute" || !isRecord(data) || typeof data.runID !== "string")
     return yield* new ConflictError({ message: "This call has opaque durable owner data. Its tool-specific recovery must settle it; operator reconciliation cannot safely prove the owner absent." })
-  const jobs = yield* Job.Service
+  if (typeof data.failed === "string")
+    return yield* new ConflictError({ message: "The Code Mode call already retains its start failure; tool-specific recovery must record that authoritative result." })
   if (CodeModeTool.hasRun(data.runID) || (yield* jobs.get(data.runID)) !== undefined || (yield* CodeModeSnapshotFile.exists(data.runID)))
     return yield* new ConflictError({ message: "This call has a retained Code Mode run, job result, or snapshot; let owner restart reconciliation settle it." })
 })
@@ -114,14 +121,20 @@ export const service = Effect.gen(function* () {
   const execution = yield* SessionExecution.Service
   const sessions = yield* SessionStore.Service
   const instances = yield* Instance.Service
+  const jobs = yield* Job.Service
+  const fs = yield* FSUtil.Service
+  const global = yield* Global.Service
   return Effect.fn("SessionToolReconcile.operator")(function* (request: SessionToolReconcile.Request) {
     const session = yield* sessions.get(request.sessionID)
     if (!session) return yield* new NotFoundError({ sessionID: request.sessionID })
-    const enabled = yield* Flag.enabled("storage_recovery").pipe(instances.provide(session), Effect.orDie)
+    const enabled = yield* Flag.enabled("storage_recovery").pipe(instances.provide(session), Effect.catchIf(() => true, () => new ConflictError({ message: "The saved Session Location is unavailable; owner absence cannot be verified." })))
     if (!enabled) return yield* new DisabledError({})
     if (!execution.withIdle) return yield* new ConflictError({ message: "This execution host does not support an idle mutation lease; operator reconciliation is unavailable." })
     return yield* make({ db, bus, execution: { withIdle: execution.withIdle }, orphan: (request, call) => requireOrphan(request, call).pipe(
       instances.provide(session),
+      Effect.provideService(Job.Service, jobs),
+      Effect.provideService(FSUtil.Service, fs),
+      Effect.provideService(Global.Service, global),
       Effect.catchIf((error) => !(error instanceof ConflictError), () => new ConflictError({ message: "The saved Session Location is unavailable; owner absence cannot be verified." })),
     ) })(request)
   })

@@ -2,8 +2,10 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { expect } from "bun:test"
 import { Bus } from "@opencode/core/bus"
+import { CodeModeApi } from "@opencode/core/codemode/api"
 import { Instance } from "@opencode/core/instance/service"
 import { Job } from "@opencode/core/job"
+import { PersistentPty } from "@opencode/core/persistent-pty"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionMessage } from "@opencode/core/session/message"
@@ -18,13 +20,14 @@ import { Global } from "@opencode/util/global"
 import { Effect } from "effect"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { tempGlobalLayer } from "../../core/test/fixture/global"
+import { disabledPersistentPtyLayer } from "../../core/test/fixture/persistent-pty"
 import { it } from "../../core/test/lib/effect"
 import { ServerFetch } from "../src/fetch"
 
 const endpoint = "/api/experimental/recovery/tool/reconcile"
 const headers = { authorization: "Basic " + btoa("opencode:secret"), "content-type": "application/json" }
 
-function setup(password?: string, enabled = true, savedEnabled?: boolean) {
+function setup(password?: string, enabled = true, savedEnabled?: boolean, fallback = false) {
   return Effect.gen(function* () {
     const directory = (yield* tmpdirScoped()).path
     const config = path.join(directory, "config")
@@ -34,7 +37,7 @@ function setup(password?: string, enabled = true, savedEnabled?: boolean) {
     const app = yield* ServerFetch.makeWithContext({
       password, app: { version: "test", channel: "latest" }, database: { path: ":memory:" },
       config: { directory: config, project: true, claude: false }, models: { fetch: false }, fs: { filewatcher: false },
-    }, { overrides: [Global.node.replace(tempGlobalLayer)] })
+    }, { overrides: [Global.node.replace(tempGlobalLayer), ...(fallback ? [PersistentPty.node.replace(disabledPersistentPtyLayer)] : [])] })
     const seed = (name = "external_receipt") => Effect.gen(function* () {
       const sessions = yield* Session.Service
       const bus = yield* Bus.Service
@@ -106,11 +109,16 @@ it.live("opaque durable owner data is not overridden and a Code Mode snapshot re
   yield* jobs.cancel("job-owner", { quiet: true })
 }))
 
-it.live("an exact retained shell result is authoritative, but another call in the same Session is not its owner", () => Effect.gen(function* () {
-  const app = yield* setup("secret")
+for (const fallback of [false, true]) it.live("exact live and retained shell owners exclude operator overwrite, including fallback=" + fallback, () => Effect.gen(function* () {
+  const app = yield* setup("secret", true, undefined, fallback)
   const state = yield* app.seed("shell")
   const instances = yield* Instance.Service.pipe(Effect.provideContext(app.context))
   const shell = yield* Shell.Service.pipe(instances.provide(state.session), Effect.provideContext(app.context))
+  const live = yield* Effect.acquireRelease(shell.create({ command: "sleep 600", toolCall: state.request, retain: true }), (info) => shell.stop(info.id, "killed").pipe(Effect.ignore))
+  expect((yield* app.post(state.request)).status).toBe(409)
+  yield* shell.stop(live.id, "killed")
+  yield* shell.wait(live.id)
+  yield* shell.release(live.id)
   const command = yield* shell.create({ command: "printf authoritative-shell-receipt", toolCall: state.request, retain: true })
   yield* shell.wait(command.id)
   expect((yield* app.post(state.request)).status).toBe(409)
@@ -120,4 +128,16 @@ it.live("an exact retained shell result is authoritative, but another call in th
   yield* shell.wait(other.id)
   expect((yield* app.post(unrelated.request)).status).toBe(204)
   yield* shell.release(other.id)
+}))
+
+it.live("Code Mode cannot borrow the server credential to attest an operator outcome", () => Effect.gen(function* () {
+  const app = yield* setup("secret")
+  const state = yield* app.seed()
+  const api = yield* CodeModeApi.Service.pipe(Effect.provideContext(app.context))
+  for (const pathname of [endpoint, endpoint + "/", endpoint.replace("recovery", "%72ecovery"), endpoint.replace("/recovery/", "//recovery/")]) {
+    const request = new Request("http://opencode.local" + pathname, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(state.request) })
+    expect((yield* api.fetch(request)).status).toBe(403)
+    expect(request.headers.has("authorization")).toBe(false)
+  }
+  expect((yield* app.post(state.request)).status).toBe(204)
 }))

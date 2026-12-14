@@ -2,6 +2,7 @@ import { Database } from "@opencode/core/database/database"
 import { V1Migration } from "@opencode/core/database/v1-migration"
 import { App } from "@opencode/core/app"
 import { CodeModeApi } from "@opencode/core/codemode/api"
+import { TOOL_RECONCILE_PATH } from "@opencode/protocol/groups/tool-reconcile"
 import { ServerHandoff } from "@opencode/core/codemode/handoff-signal"
 import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -182,6 +183,10 @@ function makeRoutes(
         CodeModeApi.Service.of({
           fetch: (request) =>
             Effect.suspend(() => {
+              // This transport lends the model the server credential. An operator attestation must never use it.
+              const pathname = decodeURIComponent(new URL(request.url).pathname).replace(/\/+/g, "/").replace(/\/$/, "")
+              if (pathname === TOOL_RECONCILE_PATH)
+                return Effect.succeed(Response.json({ message: "Tool reconciliation requires an authenticated operator, not a Code Mode request." }, { status: 403 }))
               const handle = internal
               if (!handle) return Effect.fail(new Error("The OpenCode API is not ready yet."))
               if (Option.isSome(credential)) request.headers.set("authorization", credential.value)

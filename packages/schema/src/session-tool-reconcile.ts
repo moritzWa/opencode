@@ -1,7 +1,7 @@
 export * as SessionToolReconcile from "./session-tool-reconcile.js"
 
 import { Schema } from "effect"
-import { Session } from "./session.js"
+import { SessionID } from "./session-id.js"
 import { SessionMessage } from "./session-message.js"
 
 const Detail = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(65536)).check(
@@ -19,7 +19,7 @@ export interface Attestation extends Schema.Schema.Type<typeof Attestation> {}
 
 /** The authenticated operator attests to an externally verified result, never permission to retry. */
 export const Request = Schema.Struct({
-  sessionID: Session.ID,
+  sessionID: SessionID,
   assistantMessageID: SessionMessage.ID,
   callID: Schema.String.check(Schema.isMinLength(1)),
   ...Attestation.fields,

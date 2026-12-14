@@ -2,7 +2,9 @@ import { SessionToolReconcile } from "@opencode/schema/session-tool-reconcile"
 import { HttpApiEndpoint, HttpApiSchema, OpenApi } from "effect/http-api"
 import { ConflictError, ForbiddenError, SessionNotFoundError, UnauthorizedError } from "../errors.js"
 
-export const ToolReconcileEndpoint = HttpApiEndpoint.post("recovery.reconcileTool", "/api/experimental/recovery/tool/reconcile", {
+export const TOOL_RECONCILE_PATH = "/api/experimental/recovery/tool/reconcile"
+
+export const ToolReconcileEndpoint = HttpApiEndpoint.post("recovery.reconcileTool", TOOL_RECONCILE_PATH, {
   payload: SessionToolReconcile.Request,
   success: HttpApiSchema.NoContent,
   error: [ConflictError, ForbiddenError, SessionNotFoundError, UnauthorizedError],
