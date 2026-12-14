@@ -16,6 +16,8 @@ import { isolatedEnv } from "./fixture/environment"
 
 const entry = path.join(import.meta.dir, "../src/index.ts")
 const serviceTest = process.platform === "win32" ? test.skip : test.concurrent
+// Each safe-restart case owns several real servers; keep the added process load bounded on shared CI runners.
+const safeServiceTest = process.platform === "win32" ? test.skip : test
 
 serviceTest(
   "racing restarts during concurrent starts leave one new server",
@@ -134,7 +136,7 @@ serviceTest(
 
 type Home = Awaited<ReturnType<typeof serviceHome>>
 
-serviceTest(
+safeServiceTest(
   "safe scoped restart targets one registration and a retried operation adopts its successor",
   async () => {
     await using home = await serviceHome()
@@ -208,7 +210,7 @@ serviceTest(
 
 type Snapshot = Awaited<ReturnType<typeof snapshot>>
 
-serviceTest(
+safeServiceTest(
   "safe restart preserves the source's dynamic endpoint instead of its different saved port",
   async () => {
     await using home = await serviceHome()
@@ -249,7 +251,7 @@ serviceTest(
   120_000,
 )
 
-serviceTest(
+safeServiceTest(
   "two safe restarts sharing state claim only their exact registration's operation",
   async () => {
     await using home = await serviceHome()
@@ -307,7 +309,7 @@ serviceTest(
   120_000,
 )
 
-serviceTest(
+safeServiceTest(
   "a safe restart retry finishes startup after its source already stopped",
   async () => {
     await using home = await serviceHome()
