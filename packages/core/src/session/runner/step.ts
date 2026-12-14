@@ -23,6 +23,8 @@ import { createStreamEventPublisher } from "./publish-stream-event.js"
 import { SessionRunnerRetry } from "./retry.js"
 import { SessionWatchdog } from "./watchdog.js"
 import { StorageRecovery } from "../../database/storage-recovery.js"
+import { Flag } from "../../flag.js"
+import { ToolResultUncertain } from "../tool-result-uncertain.js"
 
 export type Outcome = Data.TaggedEnum<{
   Completed: { readonly needsContinuation: boolean }
@@ -89,6 +91,8 @@ export const make = Effect.gen(function* () {
     const pendingStartSnapshot = yield* snapshots.capture().pipe(Effect.forkScoped)
     const started = yield* Clock.currentTimeMillis
     const activity = { at: started, tools: 0, storage: 0 }
+    const flags = yield* Effect.serviceOption(Flag.Service)
+    const recoverStorage = Option.isSome(flags) && (yield* flags.value.enabled("storage_recovery"))
     const storageWaiting = yield* StorageRecovery.Waiting
     const hostedTools = new Set<string>()
     let firstOutputAt: number | undefined
@@ -234,7 +238,13 @@ export const make = Effect.gen(function* () {
           !pendingStartSnapshot.pollUnsafe()
         )
           return yield* Effect.failCause(stream.cause)
-        if (streamInterrupted) yield* stopTools
+        // Preserve the provider boundary before tools settle. In recovery mode capture a lifecycle write failure
+        // instead of tearing down tool fibers that already own a completed result waiting for storage. Gate
+        // contention stays interruptible, so stop/shutdown can reach those fibers. The flag-off path is unchanged.
+        const boundary = !publisher.hasStarted() ? Exit.void : recoverStorage
+          ? yield* restore(publisher.streamed(streamedAt)).pipe(Effect.exit)
+          : yield* publisher.streamed(streamedAt).pipe(Effect.as(Exit.void))
+        if (streamInterrupted || Exit.hasInterrupts(boundary)) yield* stopTools
         const fibers = toolRuns.map((run) => run.fiber)
         // Waiting for every tool hides a failure behind a sibling that keeps running, so a decline would leave the
         // step waiting for that sibling instead of stopping it. Watch for the first failure and stop the rest. During a
@@ -264,18 +274,28 @@ export const make = Effect.gen(function* () {
         if (!streamInterrupted && Exit.isFailure(joined) && fibers.length > 0) yield* stopTools
         // Read each tool's exit once all have ended, so what they raised while stopping (a decline, a defect) counts.
         const exits = fibers.length === 0 ? [] : Exit.isSuccess(joined) ? joined.value : yield* Fiber.awaitAll(fibers)
-        const tools = classifyToolExits(exits, toolRuns, Exit.hasInterrupts(joined))
+        const tools = classifyToolExits(exits, toolRuns, Exit.hasInterrupts(joined) || Exit.hasInterrupts(boundary))
         // A tool may already have changed the outside world. A failed/cancelled terminal write is not permission
         // to request another model step, nor to turn that tool into a generic interrupted/retryable call. Leave the
         // durable RUNNING fact intact so restart recovery also requires reconciliation before continuation.
-        if (publisher.hasUnpersistedToolResult())
-          return yield* new StepFailedError({ error: {
-            type: "tool.result-uncertain",
-            message: "A tool completed but its result could not be saved. Reconcile the existing tool outcome before continuing; the tool has not been repeated.",
-          } })
-        // Step.Streamed is not an audited retryable projection. Publish it only after retained tool results commit,
-        // otherwise a FULL here could unwind this scope and cancel the tool's safe result-persistence wait.
-        if (publisher.hasStarted()) yield* publisher.streamed(streamedAt)
+        const unpersisted = publisher.unpersistedToolCallID()
+        if (recoverStorage && unpersisted !== undefined) {
+          // Preserve execution ownership semantics. A user stop releases its claim, while shutdown/handoff keeps
+          // it for authoritative owner reconciliation. Neither interruption is a failed execution or a retry.
+          if (streamInterrupted || tools.interrupted) return yield* Effect.interrupt
+          const primary = streamFailure instanceof AIError ? toSessionError(streamFailure) : publisher.record().failure
+          if (primary) {
+            // The provider's independent failure stays primary. If small failure writes fit, record it without
+            // touching the RUNNING tool; startup quarantine explicitly includes terminal assistants with such tools.
+            yield* publisher.failAssistant(primary).pipe(Effect.exit)
+            yield* publisher.publishStepFailure().pipe(Effect.exit)
+            return yield* new StepFailedError({ error: primary })
+          }
+          return yield* new StepFailedError({ error: ToolResultUncertain.error({
+            sessionID: input.sessionID, assistantMessageID: input.assistantMessageID, callID: unpersisted,
+          }) })
+        }
+        if (Exit.isFailure(boundary)) return yield* Effect.failCause(boundary.cause)
         // A server handing its process daemon or Code Mode scripts over leaves the step as a crash would: unsettled
         // calls and no step end. The next server settles them when the Session resumes, and takes over the shell
         // commands still running for them. Any other interrupt settles the calls here.

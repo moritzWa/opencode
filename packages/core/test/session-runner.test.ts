@@ -8792,7 +8792,9 @@ describe("SessionRunnerLLM", () => {
     expect(events[2]?.data.error).toMatchObject({ type: "unknown", message: "unexpected tool defect" })
   })
 
-  scenario("preserves the provider failure when tool output persistence also fails", function* (s) {
+  for (const recoverStorage of [false, true]) {
+  scenario(`preserves the provider failure when tool output persistence also fails${recoverStorage ? " with storage recovery" : ""}`, function* (s) {
+    if (recoverStorage) s.experimental = new ConfigExperimental.Info({ storage_recovery: true })
     let injected = false
     yield* s.bus.project(SessionEvent.Tool.Success, (event) => {
       if (event.data.id !== "call-store-provider-error") return Effect.void
@@ -8816,7 +8818,19 @@ describe("SessionRunnerLLM", () => {
     expect(requireAssistant(yield* s.context)).toMatchObject({
       error: { type: "provider.invalid-request", message: "Provider unavailable" },
     })
+    if (recoverStorage) {
+      const requests = s.requests.length
+      expect(requireAssistant(yield* s.context)).toMatchObject({
+        content: [{ type: "tool", id: "call-store-provider-error", state: { status: "running" } }],
+      })
+      yield* s.resume.pipe(Effect.exit)
+      expect(s.requests).toHaveLength(requests)
+      const settlement = s.settlements.at(-1)?.exit
+      expect(settlement && Exit.isFailure(settlement) ? Cause.squash(settlement.cause) : undefined)
+        .toMatchObject({ error: { type: "tool.result-uncertain" } })
+    }
   })
+  }
 
   scenario("durably fails a hosted tool left unresolved at normal provider EOF", function* (s) {
     yield* s.llm.push([hostedCall("call-hosted-eof", "effect")])
