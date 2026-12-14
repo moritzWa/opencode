@@ -26,6 +26,19 @@ export function message(cause: Cause.Cause<unknown>) {
     .find((found) => found !== undefined)
 }
 
+/** Only an exclusively SQLITE_FULL cause is eligible at an audited replay-safe transaction boundary. */
+export function isFull(cause: Cause.Cause<unknown>): boolean {
+  return cause.reasons.length > 0 && cause.reasons.every((reason) => {
+    if (Cause.isInterruptReason(reason)) return false
+    const error = Cause.isFailReason(reason) ? reason.error : reason.defect
+    if (isSqlError(error)) {
+      const code = resultCode(error.reason.cause)
+      return code !== undefined && (code & 0xff) === 13
+    }
+    return error instanceof EffectDrizzleQueryError && Cause.isCause(error.cause) && isFull(error.cause)
+  })
+}
+
 /** The readable message for a SqlError the driver reported as a storage failure. */
 export function fromSqlError(error: SqlError) {
   const code = resultCode(error.reason.cause)

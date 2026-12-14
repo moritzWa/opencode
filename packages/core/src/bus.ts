@@ -3,8 +3,9 @@ export * as Bus from "./bus.js"
 import { Cause, Clock, Context, Effect, Layer, Option, PubSub, Schema, Stream } from "effect"
 import { Event } from "@opencode/schema/event"
 import type { EventLog } from "@opencode/schema/event-log"
-import { and, asc, eq, gt, lte, sql } from "drizzle-orm"
+import { and, asc, eq, gt, lte, sql, type SQL } from "drizzle-orm"
 import { Database } from "./database/database.js"
+import { StorageRecovery } from "./database/storage-recovery.js"
 import { EventSequenceTable, EventTable } from "./event/sql.js"
 import type { Location } from "@opencode/schema/location"
 import { KeyedMutex } from "./effect/keyed-mutex.js"
@@ -19,6 +20,25 @@ import { AbsolutePath } from "@opencode/schema/schema"
 
 export type Subscriber<D extends Event.Definition = Event.Definition> = (event: Event.Payload<D>) => Effect.Effect<void>
 export type Unsubscribe = Effect.Effect<void>
+
+export interface PreparedProjection {
+  /** SQL-only, with all non-SQL work completed by preparation. May run again after a fully unwound FULL. */
+  readonly apply: Effect.Effect<void>
+  readonly replaySafe: boolean
+}
+
+export interface ProjectOptions<D extends Event.Definition> {
+  /** Disabled preparations use the original publication path, without an extra sequence read. */
+  readonly enabled?: Effect.Effect<boolean>
+  /** Runs once, outside the storage transaction. Its result owns immutable prepared data through commit. */
+  readonly prepare: (event: Event.Payload<D>) => Effect.Effect<PreparedProjection>
+}
+
+type Projector = {
+  readonly run: Subscriber
+  readonly prepare?: ProjectOptions<Event.Definition>["prepare"]
+  readonly enabled?: Effect.Effect<boolean>
+}
 
 export const latestSequence = Effect.fnUntraced(function* (
   db: Database.Interface["db"],
@@ -102,6 +122,8 @@ export const ephemeral = Event.ephemeral
 
 export interface PublishOptions<E = never> {
   readonly id?: Event.ID
+  /** A fact observed before deferred publication, such as provider stream completion. */
+  readonly created?: number
   readonly metadata?: Record<string, unknown>
   readonly location?: Location.Ref
   readonly global?: boolean
@@ -110,6 +132,8 @@ export interface PublishOptions<E = never> {
    * A failure rolls back the transaction, publishes nothing and surfaces from `publish`.
    */
   readonly commit?: (seq: number) => Effect.Effect<void, E>
+  /** Declarative SQL committed atomically; unlike `commit`, this cannot execute arbitrary Effect callbacks. */
+  readonly sqlCommit?: readonly SQL[]
 }
 
 export type PublishInput<D extends Event.DurableDefinition = Event.DurableDefinition, E = never> = readonly [
@@ -186,7 +210,11 @@ export interface Interface {
   /** @deprecated Use `subscribe()` and consume the returned stream. */
   readonly listen: (listener: Subscriber) => Effect.Effect<Unsubscribe>
   /** Registers a projector run inside each event's commit; the returned effect unregisters it. */
-  readonly project: <D extends Event.Definition>(definition: D, projector: Subscriber<D>) => Effect.Effect<Unsubscribe>
+  readonly project: <D extends Event.Definition>(
+    definition: D,
+    projector: Subscriber<D>,
+    options?: ProjectOptions<D>,
+  ) => Effect.Effect<Unsubscribe>
   readonly replay: (
     event: SerializedEvent,
     options?: { readonly publish?: boolean; readonly ownerID?: string; readonly strictOwner?: boolean },
@@ -221,7 +249,7 @@ export function configured(options?: Options) {
           durable: new Map<string, Set<PubSub.PubSub<void>>>(),
           typed: new Map<string, Set<PubSub.PubSub<Event.Payload>>>(),
         }
-        const projectors = new Map<string, Subscriber[]>()
+        const projectors = new Map<string, Projector[]>()
         const listeners = new Array<Subscriber>()
         const durableLocks = KeyedMutex.makeUnsafe<string>()
         const { db } = yield* Database.Service
@@ -312,6 +340,7 @@ export function configured(options?: Options) {
             readonly strictOwner?: boolean
           },
           commit?: (seq: number) => Effect.Effect<void, E>,
+          sqlCommit?: readonly SQL[],
         ) {
           return Effect.gen(function* () {
             const durable = definition.durable
@@ -324,10 +353,30 @@ export function configured(options?: Options) {
                 }),
               )
             }
-            const list = projectors.get(versionedType(definition.type, durable.version)) ?? []
+            const list = yield* Effect.forEach(
+              [...(projectors.get(versionedType(definition.type, durable.version)) ?? [])],
+              (item) => Effect.gen(function* () {
+                return !item.enabled || (yield* item.enabled) ? item : { ...item, prepare: undefined }
+              }),
+            )
+            // The aggregate gate preserves this sequence while SQLite's connection is released between retries.
+            // Replays and ambient/nested transactions retain their original fail-closed semantics.
+            const preparedSeq = !input && list.some((item) => item.prepare)
+              ? (yield* latestSequence(db, aggregateID)) + 1
+              : undefined
+            const prepared = preparedSeq === undefined ? undefined : yield* Effect.forEach(list, (item) => {
+              const payload = { ...event, durable: envelope(aggregateID, preparedSeq, durable.version) }
+              return item.prepare
+                ? item.prepare(payload)
+                : Effect.succeed({ apply: Effect.suspend(() => item.run(payload)), replaySafe: false })
+            })
+            const recover = prepared !== undefined && prepared.every((item) => item.replaySafe) &&
+              !commit
+            // Schema transforms are arbitrary synchronous code too; evaluate once, outside the replayed boundary.
+            const encoded = prepared ? Schema.encodeUnknownSync(definition.data)(event.data) as Record<string, unknown> : undefined
             return yield* Effect.uninterruptible(
               Effect.gen(function* () {
-                const committed = yield* db
+                const transaction = db
                   .transaction(
                     () =>
                       Effect.gen(function* () {
@@ -339,7 +388,7 @@ export function configured(options?: Options) {
                           .pipe(Effect.orDie)
                         const latest = row?.seq ?? -1
                         const encode = () =>
-                          Schema.encodeUnknownSync(definition.data)(event.data) as Record<string, unknown>
+                          encoded ?? Schema.encodeUnknownSync(definition.data)(event.data) as Record<string, unknown>
                         if (input?.strictOwner && row?.ownerID && row.ownerID !== input.ownerID) {
                           yield* Effect.die(
                             new InvalidDurableEventError({
@@ -384,6 +433,11 @@ export function configured(options?: Options) {
                           return
                         }
                         const seq = input?.seq ?? latest + 1
+                        if (preparedSeq !== undefined && seq !== preparedSeq)
+                          return yield* Effect.die(new InvalidDurableEventError({
+                            type: event.type,
+                            message: `Prepared sequence changed for aggregate ${aggregateID}`,
+                          }))
                         if (input && seq !== latest + 1) {
                           yield* Effect.die(
                             new InvalidDurableEventError({
@@ -412,10 +466,10 @@ export function configured(options?: Options) {
                           durable: { aggregateID, seq, version: durable.version },
                         } as Event.Payload
                         const route = yield* prepareRoutes([committed])
-                        for (const projector of list) {
-                          yield* projector(committed)
-                        }
+                        if (prepared) yield* Effect.forEach(prepared, (item) => item.apply, { discard: true })
+                        else for (const projector of list) yield* projector.run(committed)
                         if (commit) yield* commit(seq)
+                        if (sqlCommit) yield* Effect.forEach(sqlCommit, (statement) => db.run(statement).pipe(Effect.orDie), { discard: true })
                         yield* db
                           .insert(EventSequenceTable)
                           .values([{ aggregate_id: aggregateID, seq, owner_id: input?.ownerID }])
@@ -448,6 +502,7 @@ export function configured(options?: Options) {
                     { behavior: "immediate" },
                   )
                   .pipe(Effect.catchIf(isSqlError, Effect.die))
+                const committed = yield* recover ? StorageRecovery.transaction(db.$client, transaction) : transaction
                 if (committed) {
                   committed.route()
                   yield* Effect.forEach(
@@ -466,9 +521,10 @@ export function configured(options?: Options) {
           definition: D,
           event: Event.Payload<D>,
           commit?: PublishOptions<E>["commit"],
+          sqlCommit?: readonly SQL[],
         ) {
           return Effect.gen(function* () {
-            if (!definition.durable && commit)
+            if (!definition.durable && (commit || sqlCommit?.length))
               return yield* Effect.die(
                 new InvalidDurableEventError({
                   type: event.type,
@@ -479,7 +535,7 @@ export function configured(options?: Options) {
               const aggregateID = yield* requireAggregateID(event.type, definition.durable.aggregate, event.data)
               return yield* durableLocks.withLock(aggregateID)(
                 Effect.gen(function* () {
-                  const committed = yield* commitDurableEvent(definition, event as Event.Payload, undefined, commit)
+                  const committed = yield* commitDurableEvent(definition, event as Event.Payload, undefined, commit, sqlCommit)
                   if (!committed) return event
                   event = committed.event as Event.Payload<D>
                   yield* notify(event as Event.Payload, true)
@@ -532,7 +588,7 @@ export function configured(options?: Options) {
                   : undefined))
             return {
               id: options?.id ?? Event.ID.create(),
-              created: yield* Clock.currentTimeMillis,
+              created: options?.created ?? (yield* Clock.currentTimeMillis),
               ...(options?.metadata ? { metadata: options.metadata } : {}),
               type: definition.type,
               ...(location ? { location } : {}),
@@ -547,7 +603,7 @@ export function configured(options?: Options) {
         ) {
           return Effect.gen(function* () {
             const event = (yield* makePayload(definition, data, options)) as Event.Payload<D>
-            return yield* publishEvent(definition, event, options?.commit)
+            return yield* publishEvent(definition, event, options?.commit, options?.sqlCommit)
           })
         }
 
@@ -561,6 +617,13 @@ export function configured(options?: Options) {
                   aggregateID,
                   // The tuple's own commit types are what PublishError<I> reads; the loop erases them to unknown.
                   commit: options?.commit as PublishOptions<PublishError<I>>["commit"],
+                  sqlCommit: options?.sqlCommit,
+                  projectors: yield* Effect.forEach(
+                    [...(projectors.get(versionedType(definition.type, definition.durable.version)) ?? [])],
+                    (item) => Effect.gen(function* () {
+                      return !item.enabled || (yield* item.enabled) ? item : { ...item, prepare: undefined }
+                    }),
+                  ),
                   event: yield* makePayload(definition, data, options),
                 }
               }),
@@ -577,7 +640,23 @@ export function configured(options?: Options) {
             return yield* durableLocks.withLock(aggregateID)(
               Effect.uninterruptible(
                 Effect.gen(function* () {
-                  const committed = yield* db
+                  const preparedSeq = payloads.some((item) => item.projectors.some((projector) => projector.prepare))
+                    ? (yield* latestSequence(db, aggregateID)) + 1
+                    : undefined
+                  const prepared = preparedSeq === undefined ? undefined : yield* Effect.forEach(
+                    payloads,
+                    (item, index) => Effect.forEach(item.projectors, (projector) => {
+                      const event = { ...item.event, durable: envelope(aggregateID, preparedSeq + index, item.definition.durable.version) }
+                      return projector.prepare
+                        ? projector.prepare(event)
+                        : Effect.succeed({ apply: Effect.suspend(() => projector.run(event)), replaySafe: false })
+                    }),
+                  )
+                  const recover = prepared !== undefined && prepared.every((list) => list.every((item) => item.replaySafe)) &&
+                    payloads.every((item) => !item.commit)
+                  const encoded = prepared ? payloads.map((item) =>
+                    Schema.encodeUnknownSync(item.definition.data)(item.event.data) as Record<string, unknown>) : undefined
+                  const transaction = db
                     .transaction(
                       () =>
                         Effect.gen(function* () {
@@ -588,6 +667,11 @@ export function configured(options?: Options) {
                             .get()
                             .pipe(Effect.orDie)
                           const firstSeq = (row?.seq ?? -1) + 1
+                          if (preparedSeq !== undefined && firstSeq !== preparedSeq)
+                            return yield* Effect.die(new InvalidDurableEventError({
+                              type: payloads[0].event.type,
+                              message: `Prepared sequence changed for aggregate ${aggregateID}`,
+                            }))
                           const finalSeq = firstSeq + payloads.length - 1
                           const queued = payloads.map((item, index) => ({
                             ...item.event,
@@ -622,12 +706,10 @@ export function configured(options?: Options) {
                                 )
                             }
                             const event = queued[index]
-                            for (const projector of projectors.get(
-                              versionedType(item.definition.type, item.definition.durable.version),
-                            ) ?? []) {
-                              yield* projector(event)
-                            }
+                            if (prepared) yield* Effect.forEach(prepared[index], (item) => item.apply, { discard: true })
+                            else for (const projector of item.projectors) yield* projector.run(event)
                             if (item.commit) yield* item.commit(seq)
+                            if (item.sqlCommit) yield* Effect.forEach(item.sqlCommit, (statement) => db.run(statement).pipe(Effect.orDie), { discard: true })
                             if (persist)
                               rows.push({
                                 id: event.id,
@@ -635,7 +717,7 @@ export function configured(options?: Options) {
                                 seq,
                                 created: event.created,
                                 type: versionedType(item.definition.type, item.definition.durable.version),
-                                data: Schema.encodeUnknownSync(item.definition.data)(item.event.data) as Record<
+                                data: encoded?.[index] ?? Schema.encodeUnknownSync(item.definition.data)(item.event.data) as Record<
                                   string,
                                   unknown
                                 >,
@@ -653,6 +735,7 @@ export function configured(options?: Options) {
                       { behavior: "immediate" },
                     )
                     .pipe(Effect.catchIf(isSqlError, Effect.die))
+                  const committed = yield* recover ? StorageRecovery.transaction(db.$client, transaction) : transaction
                   committed.route()
                   yield* Effect.forEach(
                     pubsub.durable.get(aggregateID) ?? [],
@@ -899,13 +982,23 @@ export function configured(options?: Options) {
             })
           })
 
-        const project = <D extends Event.Definition>(definition: D, projector: Subscriber<D>): Effect.Effect<Unsubscribe> =>
+        const project = <D extends Event.Definition>(
+          definition: D,
+          projector: Subscriber<D>,
+          options?: ProjectOptions<D>,
+        ): Effect.Effect<Unsubscribe> =>
           Effect.sync(() => {
             const key = definition.durable
               ? versionedType(definition.type, definition.durable.version)
               : definition.type
             const list = projectors.get(key) ?? []
-            const registered: Subscriber = (event) => projector(event as Event.Payload<D>)
+            const registered: Projector = {
+              run: (event) => projector(event as Event.Payload<D>),
+              ...(options ? {
+                prepare: (event: Event.Payload) => options.prepare(event as Event.Payload<D>),
+                enabled: options.enabled,
+              } : {}),
+            }
             list.push(registered)
             projectors.set(key, list)
             return Effect.sync(() => {

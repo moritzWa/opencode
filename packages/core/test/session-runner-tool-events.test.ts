@@ -36,6 +36,7 @@ const capture = (
     readonly interruptProgress?: boolean
     readonly beforeTextDelta?: Effect.Effect<void>
     readonly pendingSnapshot?: Effect.Effect<Snapshot.ID | undefined>
+    readonly beforeTerminal?: Effect.Effect<void>
   },
 ) => {
   const published: Array<{ readonly type: string; readonly data: unknown }> = []
@@ -51,6 +52,8 @@ const capture = (
       })
       if (definition.type === SessionEvent.Text.Delta.type && options?.beforeTextDelta)
         return options.beforeTextDelta.pipe(Effect.andThen(publish))
+      if ((definition.type === SessionEvent.Tool.Success.type || definition.type === SessionEvent.Tool.Failed.type) && options?.beforeTerminal)
+        return options.beforeTerminal.pipe(Effect.andThen(publish))
       return definition.type === SessionEvent.Tool.Progress.type && options?.interruptProgress
         ? publish.pipe(Effect.andThen(Effect.interrupt))
         : publish
@@ -72,6 +75,24 @@ const capture = (
     }),
   }
 }
+
+test("retains an explicit unpersisted result when terminal publication fails, without admitting a duplicate settlement", async () => {
+  const { publisher } = capture("anthropic", { beforeTerminal: Effect.die(new Error("storage write failed")) })
+  await Effect.runPromise(publisher.publish(StreamEvent.toolCall({ id: "call-result", name: "write", input: {} })))
+  const exit = await Effect.runPromiseExit(publisher.toolExecution("call-result", "write", { content: [{ type: "text", text: "completed once" }] }))
+  expect(Exit.isFailure(exit)).toBe(true)
+  expect(publisher.hasUnpersistedToolResult()).toBe(true)
+  const duplicate = await Effect.runPromiseExit(publisher.toolExecution("call-result", "write", { content: [{ type: "text", text: "must not replace result" }] }))
+  expect(Exit.isFailure(duplicate)).toBe(true)
+  expect(publisher.hasUnpersistedToolResult()).toBe(true)
+})
+
+test("clears pending-result ownership only after the canonical tool result publishes", async () => {
+  const { publisher } = capture()
+  await Effect.runPromise(publisher.publish(StreamEvent.toolCall({ id: "call-result", name: "write", input: {} })))
+  await Effect.runPromise(publisher.toolExecution("call-result", "write", { content: [{ type: "text", text: "completed once" }] }))
+  expect(publisher.hasUnpersistedToolResult()).toBe(false)
+})
 
 test("ignores a repeated tool input start before any input arrives", async () => {
   const { published, publisher } = capture()

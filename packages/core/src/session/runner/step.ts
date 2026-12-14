@@ -22,6 +22,7 @@ import { SessionRunnerModel } from "./model.js"
 import { createStreamEventPublisher } from "./publish-stream-event.js"
 import { SessionRunnerRetry } from "./retry.js"
 import { SessionWatchdog } from "./watchdog.js"
+import { StorageRecovery } from "../../database/storage-recovery.js"
 
 export type Outcome = Data.TaggedEnum<{
   Completed: { readonly needsContinuation: boolean }
@@ -87,7 +88,8 @@ export const make = Effect.gen(function* () {
     // so it is captured while the provider request is in flight instead of delaying it.
     const pendingStartSnapshot = yield* snapshots.capture().pipe(Effect.forkScoped)
     const started = yield* Clock.currentTimeMillis
-    const activity = { at: started, tools: 0 }
+    const activity = { at: started, tools: 0, storage: 0 }
+    const storageWaiting = yield* StorageRecovery.Waiting
     const hostedTools = new Set<string>()
     let firstOutputAt: number | undefined
     const modelAttributes = {
@@ -219,6 +221,7 @@ export const make = Effect.gen(function* () {
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const stream = yield* restore(providerStream).pipe(Effect.exit)
+        const streamedAt = yield* Clock.currentTimeMillis
         const streamFailure = Option.getOrUndefined(Exit.findErrorOption(stream))
         const streamDefect =
           Exit.isFailure(stream) && Cause.hasDies(stream.cause) ? Cause.squash(stream.cause) : undefined
@@ -231,7 +234,6 @@ export const make = Effect.gen(function* () {
           !pendingStartSnapshot.pollUnsafe()
         )
           return yield* Effect.failCause(stream.cause)
-        if (publisher.hasStarted()) yield* publisher.streamed()
         if (streamInterrupted) yield* stopTools
         const fibers = toolRuns.map((run) => run.fiber)
         // Waiting for every tool hides a failure behind a sibling that keeps running, so a decline would leave the
@@ -263,6 +265,17 @@ export const make = Effect.gen(function* () {
         // Read each tool's exit once all have ended, so what they raised while stopping (a decline, a defect) counts.
         const exits = fibers.length === 0 ? [] : Exit.isSuccess(joined) ? joined.value : yield* Fiber.awaitAll(fibers)
         const tools = classifyToolExits(exits, toolRuns, Exit.hasInterrupts(joined))
+        // A tool may already have changed the outside world. A failed/cancelled terminal write is not permission
+        // to request another model step, nor to turn that tool into a generic interrupted/retryable call. Leave the
+        // durable RUNNING fact intact so restart recovery also requires reconciliation before continuation.
+        if (publisher.hasUnpersistedToolResult())
+          return yield* new StepFailedError({ error: {
+            type: "tool.result-uncertain",
+            message: "A tool completed but its result could not be saved. Reconcile the existing tool outcome before continuing; the tool has not been repeated.",
+          } })
+        // Step.Streamed is not an audited retryable projection. Publish it only after retained tool results commit,
+        // otherwise a FULL here could unwind this scope and cancel the tool's safe result-persistence wait.
+        if (publisher.hasStarted()) yield* publisher.streamed(streamedAt)
         // A server handing its process daemon or Code Mode scripts over leaves the step as a crash would: unsettled
         // calls and no step end. The next server settles them when the Session resumes, and takes over the shell
         // commands still running for them. Any other interrupt settles the calls here.
@@ -457,7 +470,11 @@ export const make = Effect.gen(function* () {
         if (record.finish?.finish === "length") return Outcome.OutputLimit({ needsContinuation })
         return Outcome.Completed({ needsContinuation })
       }),
-    )
+    ).pipe(Effect.provideService(StorageRecovery.Waiting, (waiting, at) => {
+      activity.storage += waiting ? 1 : -1
+      activity.at = at
+      storageWaiting?.(waiting, at)
+    }))
   }, Effect.scoped)
 
   return { attempt }

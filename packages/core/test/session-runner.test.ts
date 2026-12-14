@@ -5935,6 +5935,50 @@ describe("SessionRunnerLLM", () => {
     yield* s.session.wait(sessionID)
   })
 
+  for (const state of ["unresolved", "reconciled", "unexecuted"] as const) {
+    scenario(`storage recovery handles ${state} stale tool ownership without replaying sideeffects`, function* (s) {
+      s.experimental = new ConfigExperimental.Info({ storage_recovery: true })
+      yield* s.admit("Reconcile the previous tool")
+      yield* SessionInbox.promote(s.db, s.bus, sessionID, "steer")
+      const assistantMessageID = SessionMessage.ID.create()
+      yield* s.bus.publish(SessionEvent.Step.Started, {
+        sessionID, assistantMessageID, agent: Agent.ID.make("build"),
+        model: { id: ID.make("fake-model"), providerID: Provider.ID.make("fake") }, started: 0,
+      })
+      yield* s.bus.publish(SessionEvent.Tool.Input.Started, {
+        sessionID, assistantMessageID, id: "call-uncertain", name: "echo",
+      })
+      if (state !== "unexecuted") {
+        yield* s.bus.publish(SessionEvent.Tool.Input.Ended, {
+          sessionID, assistantMessageID, id: "call-uncertain", text: '{"text":"once"}',
+        })
+        yield* s.bus.publish(SessionEvent.Tool.Called, {
+          sessionID, assistantMessageID, id: "call-uncertain", input: { text: "once" }, executed: false,
+        })
+      }
+      if (state === "reconciled") {
+        // An external owner has already provided the authoritative outcome before the runner wakes.
+        yield* s.bus.publish(SessionEvent.Tool.Success, {
+          sessionID, assistantMessageID, id: "call-uncertain", content: [{ type: "text", text: "completed once" }], executed: false,
+        })
+      }
+      s.requests.length = 0
+      yield* s.llm.push([])
+      yield* s.resume.pipe(Effect.exit)
+      expect(s.executions).toEqual([])
+      if (state === "unresolved") {
+        expect(s.requests).toHaveLength(0)
+        const settlement = s.settlements.at(-1)?.exit
+        expect(settlement && Exit.isFailure(settlement) ? Cause.squash(settlement.cause) : undefined)
+          .toMatchObject({ error: { type: "tool.result-uncertain" } })
+        expect(yield* s.context).toMatchObject([{}, { content: [{ type: "tool", state: { status: "running" } }] }])
+        // Another automatic/explicit resume cannot erase the unresolved receipt and ask the model to repeat it.
+        yield* s.resume.pipe(Effect.exit)
+        expect(s.requests).toHaveLength(0)
+      } else expect(s.requests).toHaveLength(1)
+    })
+  }
+
   scenario("durably fails local tools left running by a prior process before continuing", function* (s) {
     yield* s.admit("Recover interrupted tool")
     yield* SessionInbox.promote(s.db, s.bus, sessionID, "steer")

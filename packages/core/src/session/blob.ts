@@ -715,6 +715,16 @@ const releaseLegacy = Effect.fnUntraced(function* (db: DatabaseService, ...where
       .pipe(Effect.orDie)
 })
 
+/** An empty result permits a SQL-only cancellation without the blob store's external release effects. */
+export const hasMessageRefs = Effect.fnUntraced(function* (db: DatabaseService, sessionID: SessionSchema.ID, messageID: SessionMessage.ID) {
+  const current = yield* db.select({ id: BlobRefTable.blob_id }).from(BlobRefTable)
+    .where(and(eq(BlobRefTable.session_id, sessionID), eq(BlobRefTable.message_id, messageID))).limit(1).get().pipe(Effect.orDie)
+  if (current) return true
+  const legacy = yield* db.select({ hash: LegacyBlobRefTable.hash }).from(LegacyBlobRefTable)
+    .where(and(eq(LegacyBlobRefTable.session_id, sessionID), eq(LegacyBlobRefTable.message_id, messageID))).limit(1).get().pipe(Effect.orDie)
+  return legacy !== undefined
+})
+
 /** Releases the blobs a removed message or cancelled inbox row referenced. */
 export const releaseMessage = (db: DatabaseService, sessionID: SessionSchema.ID, messageID: SessionMessage.ID) =>
   release(db, eq(BlobRefTable.session_id, sessionID), eq(BlobRefTable.message_id, messageID)).pipe(

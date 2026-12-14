@@ -115,6 +115,8 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
     called: boolean
     settled: boolean
     providerExecuted: boolean
+    /** A called tool's terminal result has not committed. Never continue the model from this state. */
+    resultPending?: boolean
     progress?: Tool.Metadata
     input?: InputExcerpt
     /** Whether input deltas arrived, so a repeated start is no longer just a relay duplicate. */
@@ -156,11 +158,11 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
   )
   const currentAssistantMessageID = () =>
     stepStarted ? Effect.succeed(assistantMessageID) : Effect.die(new Error("Tool event before assistant step start"))
-  const streamed = Effect.fnUntraced(function* () {
+  const streamed = Effect.fnUntraced(function* (created?: number) {
     yield* bus.publish(SessionEvent.Step.Streamed, {
       sessionID: input.sessionID,
       assistantMessageID: yield* startAssistant(),
-    })
+    }, { created })
   })
   let firstTokenPublished = false
   const firstToken = Effect.fnUntraced(function* () {
@@ -397,6 +399,7 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
     if (!tool || tool.settled) return false
     tool.settled = true
     LiveToolMetadata.clear(assistantMessageID, id)
+    tool.resultPending = tool.called
     yield* bus.publish(SessionEvent.Tool.Failed, {
       sessionID: input.sessionID,
       assistantMessageID,
@@ -408,6 +411,7 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
       ...failureSnapshot(tool, metadata),
       executed: tool.providerExecuted,
     })
+    tool.resultPending = false
     return true
   })
 
@@ -551,6 +555,7 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
         }
         tool.settled = true
         LiveToolMetadata.clear(assistantMessageID, event.id)
+        tool.resultPending = true
         const executed = event.providerExecuted === true || tool.providerExecuted
         if (event.result.type === "error") {
           yield* bus.publish(SessionEvent.Tool.Failed, {
@@ -562,6 +567,7 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
             executed,
             native: native(event.native),
           })
+          tool.resultPending = false
           return
         }
         yield* bus.publish(SessionEvent.Tool.Success, {
@@ -572,6 +578,7 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
           executed,
           native: native(event.native),
         })
+        tool.resultPending = false
         return
       }
       case "finish":
@@ -618,6 +625,7 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
     if (tool.settled) return yield* Effect.die(new Error(`Duplicate tool execution: ${id}`))
     tool.settled = true
     LiveToolMetadata.clear(assistantMessageID, id)
+    tool.resultPending = true
     const content = result.content
     if (!isReadonlyArrayNonEmpty(content)) return yield* Effect.die(new Error(`Tool execution has no content: ${id}`))
     const receipt = yield* BackgroundNotification.Current
@@ -631,10 +639,12 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
     }
     if (!receipt?.publish) {
       yield* bus.publish(SessionEvent.Tool.Success, data)
+      tool.resultPending = false
       return
     }
     yield* receipt.publish(data)
     receipt.published = true
+    tool.resultPending = false
   })
 
   return {
@@ -645,6 +655,7 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
     },
     progress,
     toolExecution,
+    hasUnpersistedToolResult: () => Iterable.some(tools.values(), (tool) => tool.resultPending === true),
     flush,
     failAssistant,
     failTool,

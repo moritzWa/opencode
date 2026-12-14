@@ -1,10 +1,11 @@
 import fs from "node:fs/promises"
 import path from "node:path"
 import { describe, expect } from "bun:test"
-import { DateTime, Effect, Fiber, Layer, Option, Schema, Stream } from "effect"
+import { DateTime, Deferred, Effect, Exit, Fiber, Layer, Option, Schema, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { and, asc, eq, sql } from "drizzle-orm"
 import { Database } from "@opencode/core/database/database"
+import { StorageRecovery } from "@opencode/core/database/storage-recovery"
 import { sqliteLayer } from "@opencode/core/database/sqlite.workerd"
 import { Agent } from "@opencode/core/agent"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -2699,6 +2700,50 @@ describe("SessionProjector", () => {
       )
       // The caller's own config doesn't decide: Session.fork sets ForkMedia from the parent's location.
     }).pipe(Effect.provide(mediaBlob)),
+  )
+
+  it.effect("FULL retries a prepared text result and legacy inline migration without externalizing old media", () =>
+    Effect.gen(function* () {
+      const db = yield* seedSession()
+      const bus = yield* Bus.Service
+      const store = yield* SessionStore.Service
+      const messageID = SessionMessage.ID.make("msg_hybrid_full_result")
+      const content = "result".repeat(10_000)
+      const inline = [inlineShot, {
+        type: "tool" as const, id: "call_full", name: "write", executed: false,
+        state: { status: "running" as const, input: {}, metadata: {} },
+        time: { created: 1, ran: 1 },
+      }]
+      yield* db.insert(SessionMessageTable).values(hybridRow(messageID, inline)).run().pipe(Effect.orDie)
+      yield* db.insert(SessionPartTable).values(textPart(messageID, 0, "split first")).run().pipe(Effect.orDie)
+      yield* db.run(sql`PRAGMA max_page_count = 1`).pipe(Effect.orDie)
+      const blocked = Deferred.makeUnsafe<void>()
+      const fiber = yield* bus.publish(SessionEvent.Tool.Success, {
+        sessionID, assistantMessageID: messageID, id: "call_full",
+        content: [{ type: "text", text: content }], executed: false,
+      }, { created: 21 }).pipe(
+        Effect.provideService(StorageRecovery.Waiting, (waiting) => {
+          if (waiting) Deferred.doneUnsafe(blocked, Exit.void)
+        }),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* Deferred.await(blocked)
+      expect((yield* messageRows(db, sessionID))[0]?.data).toMatchObject({ content: inline })
+      expect(yield* db.select().from(SessionPartTable).all()).toHaveLength(1)
+      yield* db.run(sql`PRAGMA max_page_count = 1073741823`).pipe(Effect.orDie)
+      yield* TestClock.adjust(1_000)
+      yield* Fiber.join(fiber)
+      expect((yield* store.message(messageID))?.message).toMatchObject({ content: [
+        { type: "text", text: "split first" },
+        { type: "tool", id: inlineShot.id, state: { content: inlineShot.state.content } },
+        { type: "tool", id: "call_full", state: { status: "completed", content: [{ type: "text", text: content }] } },
+      ] })
+      const row = (yield* messageRows(db, sessionID))[0]
+      expect(row?.data).toMatchObject({ content: [] })
+      expect(row?.time_updated).toBe(21)
+      expect(yield* db.select().from(BlobV2Table).all()).toEqual([])
+      expect(yield* db.select().from(EventTable).all()).toHaveLength(1)
+    }).pipe(Effect.provide(experimental({ storage_recovery: true, media_blob: true, part_rows: true }))),
   )
 
   it.effect("reads a split message an older build added inline content to as its parts then that content", () =>

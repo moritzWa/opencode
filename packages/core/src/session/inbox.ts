@@ -446,7 +446,10 @@ const delivered = (row: typeof SessionInboxTable.$inferSelect): Delivered => {
 export const projectCancelled = Effect.fn("SessionInbox.projectCancelled")(function* (
   db: DatabaseService,
   input: PendingRef,
+  options?: { readonly sqlOnly: true },
 ) {
+  if (options?.sqlOnly && (yield* SessionBlob.hasMessageRefs(db, input.sessionID, input.id)))
+    return yield* Effect.die(new Error("Prepared inbox cancellation acquired media refs"))
   const deleted = yield* db
     .delete(SessionInboxTable)
     .where(
@@ -460,7 +463,7 @@ export const projectCancelled = Effect.fn("SessionInbox.projectCancelled")(funct
     .get()
     .pipe(Effect.orDie)
   if (!deleted) return yield* Effect.die(new LifecycleConflict({ id: input.id }))
-  yield* SessionBlob.releaseMessage(db, input.sessionID, input.id)
+  if (!options?.sqlOnly) yield* SessionBlob.releaseMessage(db, input.sessionID, input.id)
 })
 
 /** Validation and removal share the publication transaction with competing output events. */

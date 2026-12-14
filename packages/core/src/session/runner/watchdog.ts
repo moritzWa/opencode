@@ -6,6 +6,7 @@ import { Clock, Effect } from "effect"
 export interface Activity {
   at: number
   tools: number
+  storage?: number
 }
 
 /** A tick this much later than scheduled means the computer slept, not that the event loop stalled. */
@@ -25,7 +26,7 @@ export const watch = (activity: Activity, limit = timeout()) =>
       // reconnect through the retry policy, which waits out a network that is still down.
       const asleep = now - tick - interval
       tick = now
-      if (asleep >= SUSPENDED_MS && activity.tools === 0)
+      if (asleep >= SUSPENDED_MS && activity.tools === 0 && !activity.storage)
         return yield* new AIError({
           reason: new AIError.Network({
             message: `The computer slept for ${Math.round(asleep / 60_000)} minutes during the provider response; reconnecting.`,
@@ -36,7 +37,7 @@ export const watch = (activity: Activity, limit = timeout()) =>
         })
       // Commands, subagents and user interaction can legitimately take hours. Tool settlement
       // also refreshes `at`, so the provider receives the full allowance after a long tool.
-      if (activity.tools > 0) activity.at = now
+      if (activity.tools > 0 || activity.storage) activity.at = now
       if (now - activity.at < limit) continue
       return yield* new AIError({
         reason: new AIError.Timeout({

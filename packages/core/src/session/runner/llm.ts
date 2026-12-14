@@ -562,7 +562,20 @@ const layer = Layer.effect(
     const settleStaleToolCalls = Effect.fn("SessionRunner.settleStaleToolCalls")(function* (
       sessionID: SessionSchema.ID,
     ) {
-      for (const message of yield* SessionHistory.incompleteAssistants(db, sessionID)) {
+      const messages = yield* SessionHistory.incompleteAssistants(db, sessionID)
+      if (yield* flags.enabled("storage_recovery")) {
+        // Startup reconciles owned shells, Code Mode scripts and durable jobs before waking the runner. A RUNNING
+        // call that remains has no authoritative result: process death or FULL may have lost it after sideeffects.
+        // Do not erase that evidence or ask the model to repeat it. STREAMING calls were never executed.
+        const unresolved = messages.flatMap((message) => message.type === "assistant"
+          ? message.content.filter((part) => part.type === "tool" && part.state.status === "running")
+          : [])
+        if (unresolved.length > 0) return yield* new StepFailedError({ error: {
+          type: "tool.result-uncertain",
+          message: "A previous tool call may have completed without a saved result. Reconcile its existing outcome before continuing; no tool has been repeated.",
+        } })
+      }
+      for (const message of messages) {
         if (message.type !== "assistant") continue
         for (const tool of message.content) {
           if (tool.type !== "tool" || (tool.state.status !== "streaming" && tool.state.status !== "running")) continue

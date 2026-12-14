@@ -7,6 +7,7 @@ import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { Job } from "../job.js"
+import { JobTable } from "../job/sql.js"
 import { SessionEvent } from "./event.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionMessage } from "./message.js"
@@ -132,7 +133,8 @@ export const make = Effect.fnUntraced(function* () {
     receipt.publish = (data) =>
       Effect.gen(function* () {
         const notice = (yield* list(sessionID)).find((item) => item.notificationID === receipt.notificationID)
-        const options = { commit: () => jobs.deleteBackgroundRow(receipt.notificationID) }
+        // Keep the outbox deletion declarative: arbitrary commit callbacks must never be replayed.
+        const options = { sqlCommit: [sql`DELETE FROM ${JobTable} WHERE ${JobTable.notification_id} = ${receipt.notificationID}`] }
         if (!notice) {
           yield* bus.publish(SessionEvent.Tool.Success, data, options)
           return

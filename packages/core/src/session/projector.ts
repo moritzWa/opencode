@@ -8,6 +8,7 @@ import { Config } from "../config.js"
 import { Database } from "../database/database.js"
 import { DatabaseBatch } from "../database/batch.js"
 import { Bus } from "../bus.js"
+import { Flag } from "../flag.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Model } from "@opencode/schema/model"
 import { SessionCwdStore } from "./cwd-store.js"
@@ -380,7 +381,7 @@ type Writes = Pick<
   | "updateCompaction"
 >
 
-function run(db: DatabaseService, event: MessageEvent) {
+function run(db: DatabaseService, event: MessageEvent, textToolResult = false) {
   return Effect.gen(function* () {
     const latestTyped = <T extends "shell" | "compaction">(type: T, predicate: SQL) =>
       db
@@ -400,7 +401,9 @@ function run(db: DatabaseService, event: MessageEvent) {
             return message.type === type ? (message as Extract<SessionMessage.Info, { readonly type: T }>) : undefined
           }),
         )
-    const writes = (yield* partRowsEnabled) ? partRowWrites(db, event) : messageWrites(db, event)
+    const writes = textToolResult || (yield* partRowsEnabled)
+      ? partRowWrites(db, event, textToolResult)
+      : messageWrites(db, event)
     const adapter: SessionMessageUpdater.Adapter = {
       ...writes,
       getAgent() {
@@ -627,7 +630,7 @@ function messageWrites(db: DatabaseService, event: MessageEvent): Writes {
 }
 
 /** The default write path: each assistant part is its own session_part row. */
-function partRowWrites(db: DatabaseService, event: MessageEvent): Writes {
+function partRowWrites(db: DatabaseService, event: MessageEvent, textToolResult = false): Writes {
   /**
    * The only place a legacy inline assistant row moves to session_part, called right before its parts are written.
    * `carry: false` drops the inline parts instead of copying them, for a write that replaces them all. Returns the
@@ -687,7 +690,7 @@ function partRowWrites(db: DatabaseService, event: MessageEvent): Writes {
       const { id: _, type: __, ...data } = encodeMessage({ ...message, content: [] })
       yield* db
         .update(SessionMessageTable)
-        .set({ data })
+        .set({ data, ...(textToolResult ? { time_updated: event.created } : {}) })
         .where(and(eq(SessionMessageTable.id, messageID), eq(SessionMessageTable.session_id, event.data.sessionID)))
         .run()
         .pipe(Effect.orDie)
@@ -771,7 +774,9 @@ function partRowWrites(db: DatabaseService, event: MessageEvent): Writes {
         const updated = produce(current, recipe)
         if (updated === current) return
         // `externalizePart` returns the same part when it moved nothing, so streaming updates skip the ref tables.
-        const stored = yield* SessionBlob.externalizePart(updated)
+        // The prepared Tool.Success path has only text content. Do not resolve flags, stage files, create blob
+        // identities or touch filesystem state inside a transaction that may be replayed after FULL.
+        const stored = textToolResult ? updated : yield* SessionBlob.externalizePart(updated)
         const data = SessionHistory.encodePart(stored)
         yield* db
           .update(SessionPartTable)
@@ -985,10 +990,35 @@ const layer = Layer.effectDiscard(
       }),
     )
     yield* Effect.forEach(
-      SessionEvent.DurableDefinitions,
+      SessionEvent.DurableDefinitions.filter((definition) =>
+        definition.type !== SessionEvent.Tool.Success.type && definition.type !== SessionEvent.InboxCancelled.type),
       (definition) => bus.project(definition, (event) => projectSession(db, repl, event)),
       { discard: true },
     )
+    const recoveryEnabled = Effect.gen(function* () {
+      const flags = yield* Effect.serviceOption(Flag.Service)
+      return Option.isSome(flags) && (yield* flags.value.enabled("storage_recovery"))
+    })
+    yield* bus.project(SessionEvent.Tool.Success, (event) => run(db, event), {
+      enabled: recoveryEnabled,
+      prepare: (event) => Effect.gen(function* () {
+        const safe = (yield* partRowsEnabled) &&
+          event.data.content.every((item) => item.type === "text")
+        return { apply: run(db, event, safe), replaySafe: safe }
+      }),
+    })
+    yield* bus.project(SessionEvent.InboxCancelled, (event) => projectSession(db, repl, event), {
+      enabled: recoveryEnabled,
+      prepare: (event) => Effect.gen(function* () {
+        const safe = !(yield* SessionBlob.hasMessageRefs(db, event.data.sessionID, event.data.inboxID))
+        return {
+          apply: safe
+            ? SessionInbox.projectCancelled(db, { id: event.data.inboxID, sessionID: event.data.sessionID }, { sqlOnly: true })
+            : projectSession(db, repl, event),
+          replaySafe: safe,
+        }
+      }),
+    })
     yield* bus.subscribe([SessionEvent.Step.Ended, SessionEvent.Step.Failed, SessionEvent.UsageRecorded]).pipe(
       Stream.runForEach((event) => {
         if (
