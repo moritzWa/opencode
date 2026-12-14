@@ -462,13 +462,17 @@ async function until<A>(read: () => Promise<A | undefined>, timeout = 30_000) {
   }
 }
 
-/** Stopping leaves no server, no state files, and a free port. */
+/** Stopping leaves no server, no state files or held restart locks, and a free port. */
 async function stopped(home: Home) {
   await Effect.runPromise(Service.stop({ file: home.registration }).pipe(Effect.provide(NodeFileSystem.layer)))
   // Allow the OS a moment to reap exited processes; `stop` itself waits for the owner to exit.
   await until(async () => ((await servers(home)).length === 0 ? true : undefined), 2_000).catch(() => undefined)
   expect(await servers(home)).toEqual([])
-  expect(await fs.readdir(path.dirname(home.registration)).catch(() => [])).toEqual([])
+  const directory = path.dirname(home.registration)
+  const entries = await fs.readdir(directory).catch(() => [])
+  // Lock acquisition retains the shared parent directory, but every released lease must be gone.
+  expect(entries.filter((name) => name !== "restart-locks")).toEqual([])
+  if (entries.includes("restart-locks")) expect(await fs.readdir(path.join(directory, "restart-locks"))).toEqual([])
   const server = Bun.serve({ hostname: "127.0.0.1", port: home.port, fetch: () => new Response() })
   await server.stop(true)
 }
