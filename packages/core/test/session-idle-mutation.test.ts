@@ -18,8 +18,7 @@ it.effect("idle mutation refuses interruption cleanup, settlement and the pendin
     drain: () => Effect.gen(function* () {
       drains++
       if (drains > 1) return yield* Deferred.succeed(successor, undefined).pipe(Effect.andThen(Deferred.await(finish)))
-      yield* Deferred.succeed(started, undefined)
-      yield* Effect.never.pipe(Effect.ensuring(Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(cleanup)))))
+      yield* Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never), Effect.onInterrupt(() => Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(cleanup)))))
     }),
     settled: () => drains === 1 ? Deferred.succeed(settling, undefined).pipe(Effect.andThen(Deferred.await(settled))) : Effect.void,
   })

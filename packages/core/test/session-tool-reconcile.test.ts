@@ -18,7 +18,7 @@ import { SessionToolReconcile } from "@opencode/core/session/tool-reconcile"
 import { Document, Info } from "@opencode/schema/config"
 import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { Request } from "@opencode/schema/session-tool-reconcile"
-import { Agent } from "@opencode/schema/agent"
+import { Agent } from "@opencode/core/agent"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -45,7 +45,7 @@ const fixture = Effect.gen(function* () {
   yield* bus.publish(SessionEvent.Step.Started, { sessionID: request.sessionID, assistantMessageID: request.assistantMessageID, agent: Agent.defaultID, model: { providerID: Provider.ID.make("test"), id: Model.ID.make("test") }, started: 0 })
   const call = { sessionID: request.sessionID, assistantMessageID: request.assistantMessageID, id: request.callID }
   yield* bus.publish(SessionEvent.Tool.Input.Started, { ...call, name: "receipt_writer" })
-  yield* bus.publish(SessionEvent.Tool.Input.Ended, { ...call, text: "{"operation":"original"}" })
+  yield* bus.publish(SessionEvent.Tool.Input.Ended, { ...call, text: JSON.stringify({ operation: "original" }) })
   yield* bus.publish(SessionEvent.Tool.Called, { ...call, input: { operation: "original" }, executed: true, native: { test: { itemID: "native-original" } } })
   const coordinator = yield* SessionRunCoordinator.make<Session.ID, never>({ drain: () => Effect.void })
   const make = (orphan: Parameters<typeof SessionToolReconcile.make>[0]["orphan"] = () => Effect.void) => SessionToolReconcile.make({ db, bus, execution: coordinator, orphan })
@@ -209,4 +209,13 @@ it.effect("a concurrently edited running input aborts the operator transaction",
   expect(Exit.isFailure(yield* Fiber.join(mutation))).toBe(true)
   expect(yield* state.terminals).toHaveLength(0)
   expect(yield* state.read).toMatchObject({ content: [{ state: { status: "running", input: { operation: "changed" } } }] })
+}))
+
+it.effect("reconciles a RUNNING call inside a failed assistant without rewriting the primary provider error", () => Effect.gen(function* () {
+  const state = yield* fixture
+  const error = { type: "provider.failed", message: "Original provider failure" }
+  yield* state.bus.publish(SessionEvent.Step.Failed, { sessionID: state.request.sessionID, assistantMessageID: state.request.assistantMessageID, error })
+  yield* state.make()(state.request)
+  expect(yield* state.read).toMatchObject({ error, finish: "error", content: [{ state: { status: "completed" } }] })
+  expect(yield* state.terminals).toHaveLength(1)
 }))

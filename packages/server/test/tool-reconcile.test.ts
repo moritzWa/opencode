@@ -11,7 +11,7 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionStore } from "@opencode/core/session/store"
 import { Shell } from "@opencode/core/shell"
-import { Agent } from "@opencode/schema/agent"
+import { Agent } from "@opencode/core/agent"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
@@ -134,10 +134,11 @@ it.live("Code Mode cannot borrow the server credential to attest an operator out
   const app = yield* setup("secret")
   const state = yield* app.seed()
   const api = yield* CodeModeApi.Service.pipe(Effect.provideContext(app.context))
-  for (const pathname of [endpoint, endpoint + "/", endpoint.replace("recovery", "%72ecovery"), endpoint.replace("/recovery/", "//recovery/")]) {
+  for (const pathname of [endpoint, endpoint + "?location=ignored", endpoint + "/", endpoint.replace("recovery", "%72ecovery"), endpoint.replace("/recovery/", "//recovery/")]) {
     const request = new Request("http://opencode.local" + pathname, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(state.request) })
     expect((yield* api.fetch(request)).status).toBe(403)
     expect(request.headers.has("authorization")).toBe(false)
   }
+  expect((yield* api.fetch(new Request("http://opencode.local" + endpoint, { method: "POST", headers, body: JSON.stringify(state.request) }))).status).toBe(403)
   expect((yield* app.post(state.request)).status).toBe(204)
 }))
