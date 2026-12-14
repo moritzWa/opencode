@@ -414,11 +414,12 @@ export const synthetics = Effect.fn("SessionHistory.synthetics")(function* (
 
 /**
  * The unfinished assistant messages `load(db, sessionID, "latest")` would return, read without the rest of the
- * transcript. Only these can hold a tool call that is still streaming or running.
+ * transcript. Recovery may also include a completed assistant whose tool result was never persisted.
  */
 export const incompleteAssistants = Effect.fn("SessionHistory.incompleteAssistants")(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
+  options?: { readonly includeRunningTools: true },
 ) {
   const compaction = yield* latestCompaction(db, sessionID, "latest")
   const rows = yield* db
@@ -428,7 +429,13 @@ export const incompleteAssistants = Effect.fn("SessionHistory.incompleteAssistan
       and(
         eq(SessionMessageTable.session_id, sessionID),
         eq(SessionMessageTable.type, "assistant"),
-        sql`json_extract(${SessionMessageTable.data}, '$.time.completed') is null`,
+        options?.includeRunningTools ? or(
+          sql`json_extract(${SessionMessageTable.data}, '$.time.completed') is null`,
+          sql`exists (select 1 from ${SessionPartTable} where ${SessionPartTable.message_id} = ${SessionMessageTable.id}
+            and ${SessionPartTable.type} = 'tool' and json_extract(${SessionPartTable.data}, '$.state.status') = 'running')`,
+          sql`exists (select 1 from json_each(${SessionMessageTable.data}, '$.content')
+            where json_extract(value, '$.type') = 'tool' and json_extract(value, '$.state.status') = 'running')`,
+        ) : sql`json_extract(${SessionMessageTable.data}, '$.time.completed') is null`,
         compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
       ),
     )

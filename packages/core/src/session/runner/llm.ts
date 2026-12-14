@@ -42,6 +42,7 @@ import { SessionRunnerRecovery } from "./recovery.js"
 import { SessionStep } from "./step.js"
 import { PersistentPty } from "../../persistent-pty/index.js"
 import { ToolOutput } from "../../tool-output.js"
+import { ToolResultUncertain } from "../tool-result-uncertain.js"
 import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 
@@ -562,17 +563,18 @@ const layer = Layer.effect(
     const settleStaleToolCalls = Effect.fn("SessionRunner.settleStaleToolCalls")(function* (
       sessionID: SessionSchema.ID,
     ) {
-      const messages = yield* SessionHistory.incompleteAssistants(db, sessionID)
-      if (yield* flags.enabled("storage_recovery")) {
+      const recoverStorage = yield* flags.enabled("storage_recovery")
+      const messages = yield* SessionHistory.incompleteAssistants(db, sessionID, recoverStorage ? { includeRunningTools: true } : undefined)
+      if (recoverStorage) {
         // Startup reconciles owned shells, Code Mode scripts and durable jobs before waking the runner. A RUNNING
         // call that remains has no authoritative result: process death or FULL may have lost it after sideeffects.
         // Do not erase that evidence or ask the model to repeat it. STREAMING calls were never executed.
         const unresolved = messages.flatMap((message) => message.type === "assistant"
-          ? message.content.filter((part) => part.type === "tool" && part.state.status === "running")
+          ? message.content.flatMap((part) => part.type === "tool" && part.state.status === "running"
+            ? [{ assistantMessageID: message.id, callID: part.id }] : [])
           : [])
         if (unresolved.length > 0) return yield* new StepFailedError({ error: {
-          type: "tool.result-uncertain",
-          message: "A previous tool call may have completed without a saved result. Reconcile its existing outcome before continuing; no tool has been repeated.",
+          ...ToolResultUncertain.error({ sessionID, ...unresolved[0] }),
         } })
       }
       for (const message of messages) {
