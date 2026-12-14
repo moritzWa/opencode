@@ -56,10 +56,12 @@ if (plugin) {
   await setup.waitForFrame((frame) => frame.includes(session.title))
 }
 
-function cell(text: string) {
-  const rows = setup.captureCharFrame().split("\n")
+async function cell(text: string) {
+  // The app renders continuously. Use the frame helper's renderer barrier before reading the native buffer.
+  const frame = await setup.waitForFrame((frame) => frame.includes(text))
+  const rows = frame.split("\n")
   const y = rows.findIndex((row) => row.includes(text))
-  assert.ok(y >= 0, `missing visible text ${text}:\n${setup.captureCharFrame()}`)
+  assert.ok(y >= 0, `missing visible text ${text}:\n${frame}`)
   return { x: rows[y].indexOf(text), y }
 }
 async function entries() {
@@ -73,7 +75,8 @@ async function entries() {
 async function opened(count: number) {
   const deadline = Date.now() + 2_000
   while ((await entries()).length < count) {
-    assert.ok(Date.now() < deadline, `timed out waiting for opener ${count}; frame:\n${setup.captureCharFrame()}`)
+    const frame = await setup.waitForFrame(() => true)
+    assert.ok(Date.now() < deadline, `timed out waiting for opener ${count}; frame:\n${frame}`)
     await Bun.sleep(10)
   }
   // The executable records both independent handlers. Leave time for a second
@@ -84,7 +87,7 @@ async function opened(count: number) {
 async function click(scenario: string, text: string, count: number, offset = 0) {
   setup.renderer.clearSelection()
   process.env.OPENCODE_LINK_QA_SCENARIO = scenario
-  const at = cell(text)
+  const at = await cell(text)
   if (scenario.startsWith("fallback-"))
     assert.equal(setup.renderer.getLinkAt(at.x + offset, at.y), null, `${scenario} must exercise the raw fallback`)
   else assert.equal(setup.renderer.getLinkAt(at.x + offset, at.y), text === "documentation" ? labeled : plain)
@@ -92,7 +95,7 @@ async function click(scenario: string, text: string, count: number, offset = 0) 
   await opened(count)
 }
 
-const at = cell("https://")
+const at = await cell("https://")
 assert.equal(setup.renderer.getLinkAt(at.x, at.y), plain)
 await click("native-plain", "https://", 1)
 // SGR/OpenTUI has shift, alt, ctrl only. A forwarded Cmd click has the same
@@ -101,7 +104,7 @@ await click("native-cmd-forwarded", "1234", 2)
 await click("native-labeled", "documentation", 3)
 
 async function guards(prefix: string) {
-  const at = cell("https://")
+  const at = await cell("https://")
   setup.renderer.clearSelection()
   process.env.OPENCODE_LINK_QA_SCENARIO = `${prefix}-option`
   await setup.mockMouse.click(at.x, at.y, 0, { modifiers: { alt: true } })
@@ -111,7 +114,7 @@ async function guards(prefix: string) {
   assert.ok(setup.renderer.getSelection()?.getSelectedText(), "drag must retain a selection")
   // Word-selection release must not be mistaken for the first cell click.
   setup.renderer.clearSelection()
-  const label = cell("documentation")
+  const label = await cell("documentation")
   process.env.OPENCODE_LINK_QA_SCENARIO = `${prefix}-selection-prime`
   const before = (await entries()).length
   await setup.mockMouse.click(label.x, label.y)
@@ -141,7 +144,7 @@ if (plugin) {
   await setup.renderOnce()
   await Promise.all(nodes.map((node) => node.highlightingDone))
   await setup.renderOnce()
-  const stripped = cell("https://")
+  const stripped = await cell("https://")
   assert.equal(
     setup.renderer.getLinkAt(stripped.x, stripped.y),
     null,
