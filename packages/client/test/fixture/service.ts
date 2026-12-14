@@ -58,6 +58,10 @@ const server = Bun.serve({
   port: 0,
   async fetch(request): Promise<Response> {
     const pathname = new URL(request.url).pathname
+    if (pathname === "/api/experimental/persistent-pty/shutdown") {
+      await writeFile(registration + ".shutdown-request", "")
+      return Response.json({})
+    }
     if (mode === "protocol" && pathname === "/api/experimental/persistent-pty/handoff") {
       await writeFile(registration + ".handoff-request", "")
       return Response.json({ handoff: null })

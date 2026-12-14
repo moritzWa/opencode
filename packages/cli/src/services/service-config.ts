@@ -143,6 +143,7 @@ export function processEnv(env: Info["env"]) {
 }
 
 export const registrationFile = Effect.fnUntraced(function* () {
+  if (process.env.OPENCODE_SERVICE_FILE) return path.resolve(process.env.OPENCODE_SERVICE_FILE)
   const { file, legacyRegistrationFiles } = yield* paths
   yield* Effect.forEach(legacyRegistrationFiles, (legacy) => migrateRegistration(legacy, file))
   return file

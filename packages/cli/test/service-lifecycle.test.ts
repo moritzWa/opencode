@@ -16,7 +16,6 @@ import { isolatedEnv } from "./fixture/environment"
 const entry = path.join(import.meta.dir, "../src/index.ts")
 const serviceTest = process.platform === "win32" ? test.skip : test.concurrent
 
-
 serviceTest(
   "racing restarts during concurrent starts leave one new server",
   async () => {
@@ -117,7 +116,6 @@ serviceTest(
   120_000,
 )
 
-
 serviceTest(
   "a server that fails to boot reports the failure without respawning",
   async () => {
@@ -134,7 +132,99 @@ serviceTest(
 )
 
 type Home = Awaited<ReturnType<typeof serviceHome>>
+
+serviceTest(
+  "safe scoped restart targets one registration and a retried operation adopts its successor",
+  async () => {
+    await using home = await serviceHome()
+    await ensure(home)
+    const before = await settled(home)
+    const scope = path.join(home.root, "scope.json")
+    await fs.writeFile(scope, JSON.stringify({ version: 1, id: "safe-retry", sessions: [] }), { mode: 0o600 })
+    await expect(
+      cli(
+        home,
+        "service",
+        "restart",
+        "--safe",
+        "--service-file",
+        home.registration,
+        "--expected-pid",
+        String(before.pid + 1),
+      ),
+    ).rejects.toThrow("registration changed")
+    expect((await settled(home)).pid).toBe(before.pid)
+    const args = [
+      "service",
+      "restart",
+      "--safe",
+      "--service-file",
+      home.registration,
+      "--recovery-scope",
+      scope,
+      "--expected-pid",
+      String(before.pid),
+    ]
+    await cli(home, ...args)
+    const successor = await settled(home)
+    expect(successor.pid).not.toBe(before.pid)
+    await exited(before.pid)
+    await cli(home, ...args)
+    expect((await settled(home)).pid).toBe(successor.pid)
+    const ledger = await Bun.file(path.join(home.root, "state", "opencode", "restart-recovery.json")).json()
+    expect(ledger).toMatchObject({ complete: true, sourcePID: before.pid, scope: { id: "safe-retry" }, losses: {} })
+    await Effect.runPromise(Service.stop({ file: home.registration }).pipe(Effect.provide(NodeFileSystem.layer)))
+  },
+  120_000,
+)
+
 type Snapshot = Awaited<ReturnType<typeof snapshot>>
+
+serviceTest(
+  "a safe restart retry finishes startup after its source already stopped",
+  async () => {
+    await using home = await serviceHome()
+    await ensure(home)
+    const before = await settled(home)
+    const source = await Bun.file(home.registration).json()
+    const scope = { version: 1, id: "stopped-source", sessions: [] }
+    const input = path.join(home.root, "scope.json")
+    await fs.writeFile(input, JSON.stringify(scope), { mode: 0o600 })
+    await fs.writeFile(
+      path.join(home.root, "state", "opencode", "restart-recovery.json"),
+      JSON.stringify({
+        scope,
+        sourcePID: source.pid,
+        sourceID: source.id,
+        sourceURL: source.url,
+        serviceFile: home.registration,
+        losses: {},
+        complete: false,
+      }),
+      { mode: 0o600 },
+    )
+    await Effect.runPromise(
+      Service.stop({ file: home.registration, safe: true, expectedPID: before.pid }).pipe(
+        Effect.provide(NodeFileSystem.layer),
+      ),
+    )
+    await cli(
+      home,
+      "service",
+      "restart",
+      "--safe",
+      "--service-file",
+      home.registration,
+      "--expected-pid",
+      String(before.pid),
+      "--recovery-scope",
+      input,
+    )
+    expect((await settled(home)).pid).not.toBe(before.pid)
+    await Effect.runPromise(Service.stop({ file: home.registration }).pipe(Effect.provide(NodeFileSystem.layer)))
+  },
+  120_000,
+)
 
 async function serviceHome(options: { readonly failBoot?: boolean } = {}) {
   // Bun resolves symlinks in the entry path, so process command lines carry the real directory.

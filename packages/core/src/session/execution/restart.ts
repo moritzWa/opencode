@@ -1,9 +1,10 @@
 export * as SessionRestart from "./restart.js"
 
-import { Cause, Context, Effect, Exit, Layer, Option, Schema } from "effect"
+import { Cause, Context, Effect, Exit, FileSystem, Layer, Option, Schema } from "effect"
 import { isReadonlyArrayNonEmpty } from "effect/Array"
 import { and, asc, eq, inArray, sql } from "drizzle-orm"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { filesystem } from "@opencode/util/effect/app-node-platform"
 import { ID } from "@opencode/schema/shell"
 import { Agent } from "../../agent.js"
 import { BlobStore } from "../../blob-store.js"
@@ -27,6 +28,7 @@ import { SessionContext } from "../context.js"
 import { Shell } from "../../shell.js"
 import { LegacyShellRecovery } from "../../shell/legacy-recovery.js"
 import { Global } from "@opencode/util/global"
+import { RestartRecovery } from "@opencode/util/restart-recovery"
 import { ImageGenerateTool } from "../../tool/plugin/image-generate.js"
 import { ShellTool } from "../../tool/plugin/shell.js"
 import { VideoGenerateTool } from "../../tool/plugin/video-generate.js"
@@ -38,7 +40,7 @@ import { SessionHistory } from "../history.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
 import { SessionStore } from "../store.js"
-import { SessionInboxTable, SessionPartTable } from "../sql.js"
+import { SessionInboxTable, SessionPartTable, SessionTable } from "../sql.js"
 import { ShellResult } from "../../shell/result.js"
 import { Tool } from "../../tool.js"
 import { ToolOutput } from "../../tool-output.js"
@@ -126,8 +128,23 @@ export const layer = (options?: Options) =>
       const repl = yield* CodeModeRepl.Service
       const db = (yield* Database.Service).db
       const global = yield* Global.Service
+      const fs = yield* FileSystem.FileSystem
+      const save = (ledger: RestartRecovery.Ledger) =>
+        RestartRecovery.write(global.state, ledger).pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.orDie)
       const scope = yield* Effect.scope
       const maxAttempts = options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
+      let planned: RestartRecovery.Ledger | undefined
+      const recordLoss = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, id: string, description: string) {
+        if (!planned || planned.complete) return false
+        // Eligibility comes only from the explicit caller scope, never supervisor-private state.
+        if (!planned.scope.sessions.includes(sessionID)) return true
+        planned = {
+          ...planned,
+          losses: { ...planned.losses, [sessionID]: { ...planned.losses[sessionID], [id]: description } },
+        }
+        yield* save(planned)
+        return true
+      })
 
       const wake = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
         const owner = yield* store.get(sessionID)
@@ -158,6 +175,15 @@ export const layer = (options?: Options) =>
             { commit: (seq) => store.release(sessionID, seq) },
           )
           return false
+        }
+        if (planned?.losses[sessionID]) {
+          const claim = yield* db
+            .select({ stamp: SessionTable.time_suspended })
+            .from(SessionTable)
+            .where(eq(SessionTable.id, sessionID))
+            .get()
+            .pipe(Effect.orDie)
+          if (claim?.stamp != null && planned.claims?.[sessionID] === claim.stamp) return true
         }
         yield* bus.publish(SessionEvent.Synthetic, {
           sessionID,
@@ -236,6 +262,17 @@ export const layer = (options?: Options) =>
           jobs,
           background.notificationID,
           Effect.gen(function* () {
+            if (
+              background.status === "running" &&
+              (yield* recordLoss(
+                recovery.sessionID,
+                background.id,
+                `${restartMessage(background, recovery).description} (${background.id})`,
+              ))
+            ) {
+              yield* jobs.completeBackground(background.notificationID)
+              return true
+            }
             const delivered = yield* (notice?.notices ?? sessions)
               .synthetic({
                 id: background.notificationID,
@@ -653,6 +690,10 @@ export const layer = (options?: Options) =>
         readonly notices: Notices
         readonly resume: boolean
       }): Effect.fn.Return<boolean> {
+        if (yield* recordLoss(input.sessionID, input.call.runID, `Code Mode script (${input.call.runID})`)) {
+          yield* failCodeModeCall(input.sessionID, input.call)
+          return true
+        }
         const delivered = yield* input.notices
           .synthetic({
             id: CodeModeJob.noticeID(input.call.runID),
@@ -1037,6 +1078,11 @@ export const layer = (options?: Options) =>
 
       return Service.of({
         resumeSuspendedSessions: Effect.gen(function* () {
+          const ledger = yield* RestartRecovery.read(global.state).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.orDie,
+          )
+          planned = ledger
           const active = yield* execution.active
           const allPending = yield* jobs.pendingBackground
           // Dead Code Mode workers (closed or orphaned unclosed workers with no surviving script) and their
@@ -1383,6 +1429,57 @@ export const layer = (options?: Options) =>
             { discard: true },
           )
 
+          // Losses are durable before their jobs are acknowledged. Admit one idempotent aggregate only after
+          // classification finishes, before native execution recovery, so it replaces rather than duplicates Continue.
+          if (planned && !planned.complete) {
+            const claims = yield* db
+              .select({ id: SessionTable.id, stamp: SessionTable.time_suspended })
+              .from(SessionTable)
+              .where(
+                inArray(
+                  SessionTable.id,
+                  Object.keys(planned.losses).map((id) => SessionSchema.ID.make(id)),
+                ),
+              )
+              .all()
+              .pipe(Effect.orDie)
+            planned = {
+              ...planned,
+              claims: Object.fromEntries(
+                claims.flatMap((claim) => (claim.stamp === null ? [] : [[claim.id, claim.stamp]])),
+              ),
+            }
+            yield* save(planned)
+            for (const [owner, losses] of Object.entries(planned.losses)) {
+              const sessionID = SessionSchema.ID.make(owner)
+              const session = yield* store.get(sessionID)
+              if (!session || session.parentID || session.revert || session.time.archived) continue
+              const id = SessionMessage.ID.make(RestartRecovery.noticeID(planned.scope.id, sessionID))
+              yield* sessions
+                .synthetic({
+                  id,
+                  sessionID,
+                  text: RestartRecovery.text(losses),
+                  description: "Continuing after restart",
+                  metadata: { notice: "restart", restartID: planned.scope.id, lostJobs: losses },
+                  resume: false,
+                })
+                .pipe(Effect.orDie)
+              // A delivered retry has no inbox row and must not start another execution. A pending notice keeps
+              // its wake marker through a boot crash, including a crash after the manifest is marked complete.
+              const marked = yield* db
+                .update(SessionInboxTable)
+                .set({ wake_on_restart: true })
+                .where(and(eq(SessionInboxTable.id, id), eq(SessionInboxTable.session_id, sessionID)))
+                .returning({ id: SessionInboxTable.id })
+                .all()
+                .pipe(Effect.orDie)
+              if (marked.length && !suspended.has(sessionID)) wakes.add(sessionID)
+            }
+            planned = { ...planned, complete: true }
+            yield* save(planned)
+          }
+
           // A directly driven child can also settle and wake its parent. Account for every
           // claimed execution before starting any of them, leaving running jobs to SubagentJob.
           const resumed = yield* execution.active
@@ -1437,6 +1534,7 @@ export const node = makeGlobalNode({
   service: Service,
   layer: layer(),
   deps: [
+    filesystem,
     SessionStore.node,
     SessionExecution.node,
     Bus.node,

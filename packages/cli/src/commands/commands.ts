@@ -532,7 +532,27 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
       description: "Manage the background server",
       commands: [
         Spec.make("start", { description: "Start the background server" }),
-        Spec.make("restart", { description: "Restart the background server" }),
+        Spec.make("restart", {
+          description: "Restart the background server",
+          params: {
+            safe: Flag.Boolean("safe").pipe(
+              Flag.withDescription("Require a successful planned handoff"),
+              Flag.withDefault(false),
+            ),
+            recoveryScope: Flag.String("recovery-scope").pipe(
+              Flag.withDescription("Private restart recovery scope JSON"),
+              Flag.optional,
+            ),
+            serviceFile: Flag.String("service-file").pipe(
+              Flag.withDescription("Exact service registration file"),
+              Flag.optional,
+            ),
+            expectedPid: Flag.Int("expected-pid").pipe(
+              Flag.withDescription("Expected source server PID"),
+              Flag.optional,
+            ),
+          },
+        }),
         Spec.make("status", { description: "Show background server status" }),
         Spec.make("stop", { description: "Stop the background server" }),
         Spec.make("get", {

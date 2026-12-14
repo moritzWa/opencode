@@ -46,6 +46,10 @@ export type StopOptions = {
   readonly file?: string
   /** How to handle persistent terminals before stopping the service. */
   readonly pty?: "clear" | "handoff"
+  /** Abort without shutdown or signalling if handoff preparation fails. */
+  readonly safe?: boolean
+  /** Refuse to stop a different registration than the caller inspected. */
+  readonly expectedPID?: number
 }
 
 /** Contents of the local service registration file. */
