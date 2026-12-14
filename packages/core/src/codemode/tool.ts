@@ -310,13 +310,16 @@ type RunEntry = LiveRun | SavedRun
 // Runs, their snapshots and detached waiters are process-global: one server runs per process, so they belong to this
 // server alone and die with it.
 const runs = new Map<string, RunEntry>()
+// Expected SuspendError means live host work cannot move, not that preparation failed. Keep its job/outbox
+// running until source teardown; the successor reports the missing snapshot instead of replaying the host call.
+const unresumable = new Map<string, { release: Deferred.Deferred<void>; cancel: Effect.Effect<void> }>()
 
 const forget = (runID: string, run: LiveRun) => {
   if (runs.get(runID) === run) runs.delete(runID)
 }
 
-/** Whether the run with this ID was saved for the next server. */
-export const savedRun = (runID: string) => runs.get(runID)?.status === "saved"
+/** Whether the next server owns this run, through a snapshot or explicit nonresumable-job recovery. */
+export const savedRun = (runID: string) => runs.get(runID)?.status === "saved" || unresumable.has(runID)
 
 // The data of waits that saw their run suspend: that waiter's cancel must keep the snapshot a later wait resumes.
 const detached = new WeakSet<RunData>()
@@ -637,26 +640,42 @@ export const suspendAll: Effect.Effect<boolean> = Effect.gen(function* () {
   return candidates.length > 0
 })
 
-/** A failed prepare keeps the original tool/job waiter pending and can resume even if persistence failed. */
+/** Persistence failures roll back original waiters. Expected nonresumable host calls stay live until source teardown. */
 export const prepareHandoff = Effect.gen(function* () {
   const store = yield* Effect.serviceOption(CodeModeSnapshots.Service)
   if (Option.isNone(store)) return false
   const candidates = Array.from(runs).filter(([, run]) => run.status === "live" && run.full)
   yield* Effect.forEach(
     candidates,
-    ([id]) => suspend(id, true).pipe(Effect.provideService(CodeModeSnapshots.Service, store.value)),
+    ([id, run]) =>
+      suspend(id, true).pipe(
+        Effect.provideService(CodeModeSnapshots.Service, store.value),
+        Effect.catchIf(
+          (error) => error instanceof CodeMode.SuspendError,
+          () =>
+            Effect.sync(() => {
+              unresumable.set(id, { release: Deferred.makeUnsafe<void>(), cancel: run.cancel })
+              return false
+            }),
+        ),
+      ),
     { concurrency: "unbounded" },
   ).pipe(Effect.orDie)
   return candidates.length > 0
 })
 
 export const rollbackHandoff = Effect.gen(function* () {
+  const pending = [...unresumable.values()]
+  unresumable.clear()
+  for (const run of pending) yield* Deferred.succeed(run.release, undefined)
   for (const run of runs.values())
     if (run.status === "saved" && run.rollback) yield* Deferred.succeed(run.rollback, undefined)
 })
 
-/** Parks a saved script's job until a failed handoff releases it to settle cancelled. */
+/** Keeps handoff-owned jobs running in the outbox until teardown or explicit abandonment. */
 export const parkSaved = (runID: string): Effect.Effect<void> => {
+  const pending = unresumable.get(runID)
+  if (pending) return Deferred.await(pending.release)
   const saved = runs.get(runID)
   if (saved?.status !== "saved") return Effect.void
   const release = (saved.release ??= Deferred.makeUnsafe<void>())
@@ -665,6 +684,10 @@ export const parkSaved = (runID: string): Effect.Effect<void> => {
 
 /** Cancels the runs a failed handoff saved, removing their snapshots so they end interrupted instead of resuming. */
 export const discardSaved: Effect.Effect<void> = Effect.gen(function* () {
+  const pending = [...unresumable.values()]
+  for (const run of pending) yield* run.cancel.pipe(Effect.ignoreCause)
+  unresumable.clear()
+  for (const run of pending) yield* Deferred.succeed(run.release, undefined)
   const saved = Array.from(runs.values()).filter((run): run is SavedRun => run.status === "saved")
   yield* Effect.forEach(saved, (run) => run.cancel.pipe(Effect.ignoreCause), { concurrency: "unbounded" })
   for (const run of saved) if (run.rollback) yield* Deferred.succeed(run.rollback, undefined)

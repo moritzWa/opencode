@@ -863,6 +863,125 @@ const fakeSlow = (gate: Deferred.Deferred<void>, codemode = true) => {
 }
 
 describe("Code Mode scripts across a graceful restart", () => {
+  it.live("reports nonresumable POST jobs once only to scoped owners without replaying requests", () =>
+    Effect.gen(function* () {
+      const built = yield* world
+      const requests: string[] = []
+      const server = Bun.serve({
+        port: 0,
+        fetch: (request) => {
+          requests.push(`${request.method} ${new URL(request.url).pathname}`)
+          return new Promise<Response>((resolve) =>
+            request.signal.addEventListener("abort", () => resolve(new Response("aborted")), { once: true }),
+          )
+        },
+      })
+      yield* Effect.addFinalizer(() => Effect.promise(() => server.stop(true)))
+      const first = yield* Scope.make()
+      const one = yield* built.server(first)
+      yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
+      const sessions = Context.get(one, Session.Service)
+      const owners = yield* Effect.forEach(
+        [
+          { name: "visible", count: 2 },
+          { name: "hidden", count: 1 },
+          { name: "archived", count: 1 },
+          { name: "stopped", count: 1 },
+        ],
+        (owner) => create(sessions, built.project).pipe(Effect.map((session) => ({ ...owner, session }))),
+      )
+      const issued = new Set<string>()
+      yield* built.llm.serve((request) => {
+        const owner = owners.find((owner) => JSON.stringify(request.messages).includes(`post-owner-${owner.name}`))
+        if (!owner || issued.has(owner.name) || !request.tools.some((tool) => tool.name === "execute"))
+          return TestLLM.text("Done", "done")
+        issued.add(owner.name)
+        return TestLLM.toolCalls(
+          ...Array.from({ length: owner.count }, (_, index) =>
+            StreamEvent.toolCall({
+              id: `post-${owner.name}-${index}`,
+              name: "execute",
+              input: {
+                code: `return await fetch(${JSON.stringify(`${server.url}hold/${owner.name}/${index}`)}, {method: "POST"}).then(r => r.text())`,
+                background: true,
+              },
+            }),
+          ),
+        )
+      })
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(
+        Effect.provide(Context.get(one, LocationServiceMap.Service).get(owners[0]!.session.location)),
+      )
+      for (const owner of owners) {
+        yield* sessions.prompt({ sessionID: owner.session.id, text: `post-owner-${owner.name}` })
+        yield* sessions.wait(owner.session.id)
+      }
+      yield* until(() => requests.length === 5)
+      yield* waitFor(() => Effect.map(built.db.select().from(JobTable).all(), (rows) => rows.length === 5))
+      for (const owner of owners) yield* sessions.wait(owner.session.id)
+      const visible = owners[0]!.session
+      yield* writeScope(built, "nonresumable-post", [visible.id])
+      const archived = owners.find((owner) => owner.name === "archived")!.session
+      yield* built.db
+        .update(SessionTable)
+        .set({ time_archived: Date.now() })
+        .where(eq(SessionTable.id, archived.id))
+        .run()
+      const before = (yield* built.llm.requests()).length
+      const refused = yield* makePersistentPtyHandoff({
+        pty: {
+          handoff: () =>
+            Effect.fail(new PersistentPty.UnavailableError({ message: "daemon refused after classifying host work" })),
+        },
+        handoff: Context.get(one, ServerHandoff.Service),
+      })
+      expect(Exit.isFailure(yield* Effect.exit(refused.handoff.pipe(Effect.provide(one))))).toBe(true)
+      expect(requests).toHaveLength(5)
+      expect((yield* built.llm.requests()).length).toBe(before)
+      const endpoint = yield* makePersistentPtyHandoff({
+        pty: Context.get(one, PersistentPty.Service),
+        handoff: Context.get(one, ServerHandoff.Service),
+      })
+      expect(Exit.isSuccess(yield* Effect.exit(endpoint.handoff.pipe(Effect.provide(one))))).toBe(true)
+      expect(requests).toHaveLength(5)
+      yield* Scope.close(first, Exit.void)
+      expect((yield* built.db.select().from(JobTable).all()).map((row) => row.status)).toEqual(Array(5).fill("running"))
+      // The real successor is a new process. Clear only process-local handoff reservations in this shared-process fixture.
+      yield* CodeModeTool.rollbackHandoff
+      const second = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+      const two = yield* built.server(second)
+      const recovered = Context.get(two, Session.Service)
+      yield* recoverPlanned(built, Context.get(two, SessionRestart.Service))
+      yield* waitFor(() =>
+        Effect.map(recovered.context(visible.id), (messages) =>
+          messages.some(
+            (message) => message.type === "synthetic" && message.metadata?.restartID === "nonresumable-post",
+          ),
+        ),
+      )
+      yield* recovered.wait(visible.id)
+      const ledger = yield* RestartRecovery.read(built.state, built.recovery.file, "nonresumable-post")
+      expect(Object.keys(ledger?.losses ?? {})).toEqual([visible.id])
+      expect(Object.keys(ledger?.losses[visible.id] ?? {})).toHaveLength(2)
+      expect((yield* built.llm.requests()).length).toBe(before + 1)
+      expect(requests.toSorted()).toEqual(
+        [
+          "POST /hold/visible/0",
+          "POST /hold/visible/1",
+          "POST /hold/hidden/0",
+          "POST /hold/archived/0",
+          "POST /hold/stopped/0",
+        ].toSorted(),
+      )
+      for (const owner of owners.slice(1))
+        expect((yield* recovered.context(owner.session.id)).filter((message) => message.type === "synthetic")).toEqual(
+          [],
+        )
+      yield* recoverPlanned(built, Context.get(two, SessionRestart.Service))
+      expect((yield* built.llm.requests()).length).toBe(before + 1)
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
+  )
   for (const failure of ["daemon-after-park", "snapshot-write"] as const) {
     it.live(`rolls back ${failure} without failing the original script waiter or cancelling its shell`, () =>
       Effect.gen(function* () {
