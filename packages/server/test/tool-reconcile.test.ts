@@ -2,12 +2,17 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { expect } from "bun:test"
 import { Bus } from "@opencode/core/bus"
+import { Instance } from "@opencode/core/instance/service"
 import { Job } from "@opencode/core/job"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionStore } from "@opencode/core/session/store"
+import { Shell } from "@opencode/core/shell"
 import { Agent } from "@opencode/schema/agent"
+import { AbsolutePath } from "@opencode/schema/schema"
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
 import type { SessionToolReconcile } from "@opencode/schema/session-tool-reconcile"
 import { Global } from "@opencode/util/global"
 import { Effect } from "effect"
@@ -33,9 +38,9 @@ function setup(password?: string, enabled = true, savedEnabled?: boolean) {
     const seed = (name = "external_receipt") => Effect.gen(function* () {
       const sessions = yield* Session.Service
       const bus = yield* Bus.Service
-      const session = yield* sessions.create({ location: { directory } })
+      const session = yield* sessions.create({ location: { directory: AbsolutePath.make(directory) } })
       const request: SessionToolReconcile.Request = { sessionID: session.id, assistantMessageID: SessionMessage.ID.create(), callID: "receipt", verified: true, evidence: "Verified external receipt for this operation", outcome: { status: "success", text: "Verified completed operation" } }
-      yield* bus.publish(SessionEvent.Step.Started, { sessionID: session.id, assistantMessageID: request.assistantMessageID, agent: Agent.defaultID, model: { providerID: "test", id: "test" }, started: 0 })
+      yield* bus.publish(SessionEvent.Step.Started, { sessionID: session.id, assistantMessageID: request.assistantMessageID, agent: Agent.defaultID, model: { providerID: Provider.ID.make("test"), id: Model.ID.make("test") }, started: 0 })
       const call = { sessionID: session.id, assistantMessageID: request.assistantMessageID, id: request.callID }
       yield* bus.publish(SessionEvent.Tool.Input.Started, { ...call, name })
       yield* bus.publish(SessionEvent.Tool.Input.Ended, { ...call, text: "{}" })
@@ -99,4 +104,20 @@ it.live("opaque durable owner data is not overridden and a Code Mode snapshot re
   yield* jobs.start({ id: "job-owner", type: "execute", run: Effect.never })
   expect((yield* app.post(active.request)).status).toBe(409)
   yield* jobs.cancel("job-owner", { quiet: true })
+}))
+
+it.live("an exact retained shell result is authoritative, but another call in the same Session is not its owner", () => Effect.gen(function* () {
+  const app = yield* setup("secret")
+  const state = yield* app.seed("shell")
+  const instances = yield* Instance.Service.pipe(Effect.provideContext(app.context))
+  const shell = yield* Shell.Service.pipe(instances.provide(state.session), Effect.provideContext(app.context))
+  const command = yield* shell.create({ command: "printf authoritative-shell-receipt", toolCall: state.request, retain: true })
+  yield* shell.wait(command.id)
+  expect((yield* app.post(state.request)).status).toBe(409)
+  yield* shell.release(command.id)
+  const unrelated = yield* app.seed("shell")
+  const other = yield* shell.create({ command: "printf unrelated-receipt", toolCall: { ...unrelated.request, callID: "another-call" }, retain: true })
+  yield* shell.wait(other.id)
+  expect((yield* app.post(unrelated.request)).status).toBe(204)
+  yield* shell.release(other.id)
 }))

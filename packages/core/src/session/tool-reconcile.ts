@@ -61,7 +61,9 @@ export function make(input: {
       )).get().pipe(Effect.orDie)
       if (!row) return yield* new ConflictError({ message: "No assistant message matches this session and assistantMessageID." })
       const message = yield* SessionHistory.loadMessageRow(input.db, row).pipe(Effect.orDie)
-      const call = message.type === "assistant" ? message.content.find((part) => part.type === "tool" && part.id === request.callID) : undefined
+      const calls = message.type === "assistant" ? message.content.filter((part) => part.type === "tool" && part.id === request.callID) : []
+      if (calls.length > 1) return yield* new ConflictError({ message: "The assistant contains ambiguous duplicate call IDs; operator reconciliation cannot safely select a call." })
+      const call = calls[0]
       if (!call || call.type !== "tool") return yield* new ConflictError({ message: "No tool call matches these IDs." })
       if (call.state.status === "streaming") return yield* new ConflictError({ message: "Streaming input is not an orphaned running tool call." })
       if (call.state.status !== "running") {
@@ -91,7 +93,7 @@ export function make(input: {
       // This SQL-only postcondition intentionally disables automatic FULL retry for this operator write.
       const options = { commit: () => Effect.gen(function* () {
         const projected = yield* inspect
-        if (!projected.settled || !isDeepStrictEqual(projected.call.state.input, current.call.state.input) || projected.call.executed !== current.call.executed || !isDeepStrictEqual(projected.call.native, current.call.native))
+        if (!projected.settled || !isDeepStrictEqual(projected.call.state.input, current.call.state.input) || (projected.call.executed === true) !== (current.call.executed === true) || !isDeepStrictEqual(projected.call.native, current.call.native))
           return yield* new ConflictError({ message: "The tool call changed during reconciliation; no operator result was committed." })
       }) }
       // Lock order is coordinator admission -> inbox -> Bus aggregate -> SQLite; never a DB transaction around publish.

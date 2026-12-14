@@ -176,7 +176,7 @@ export interface Interface {
   // with the given status and stays observable until retention evicts it. Returns at
   // once; `wait` observes the exit. Ignored once the command has ended or is already stopping.
   readonly stop: (id: Shell.ID, reason: StopReason) => Effect.Effect<Shell.Info, NotFoundError>
-  // The daemon command a tool call started, while it is known here (including one taken back after a restart).
+  // The command a tool call started, while known here (including a daemon command taken back after restart).
   readonly byToolCall: (call: ToolCall) => Effect.Effect<Shell.Info | undefined>
   readonly output: (id: Shell.ID, input?: Shell.OutputInput) => Effect.Effect<Shell.Output, NotFoundError>
   readonly remove: (id: Shell.ID) => Effect.Effect<void, NotFoundError>
@@ -1069,8 +1069,7 @@ const layer = () =>
         byToolCall: Effect.fn("Shell.byToolCall")((call: ToolCall) =>
           Effect.sync(
             () =>
-              daemonRuns
-                ?.list()
+              [...spawned.runs.list(), ...(daemonRuns?.list() ?? [])]
                 .find(
                   (run) =>
                     run.toolCall?.sessionID === call.sessionID &&

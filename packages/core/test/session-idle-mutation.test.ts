@@ -53,3 +53,12 @@ it.effect("interrupted idle mutation releases admission and other keys remain in
   yield* Fiber.join(waiting)
   expect(yield* coordinator.isActive("held")).toBe(false)
 }))
+
+it.effect("each explicit run of a synchronously completing drain executes exactly once", () => Effect.gen(function* () {
+  let runs = 0
+  const coordinator = yield* SessionRunCoordinator.make<string, never>({ drain: () => Effect.sync(() => { runs++ }) })
+  for (let index = 0; index < 100; index++) {
+    yield* coordinator.run("session")
+    expect(runs).toBe(index + 1)
+  }
+}))

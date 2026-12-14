@@ -136,15 +136,18 @@ export const make = <Key, E, Reason = never>(options: {
     const run = (key: Key, runOptions?: { readonly continued?: boolean }): Effect.Effect<void, E> =>
       admissions.withLock(key)(Effect.sync(() => {
         const execution = executions.get(key)
-        return execution ?? start(key, true, "input", runOptions?.continued)
-      })).pipe(Effect.flatMap((execution) => {
+        if (execution !== undefined) {
           // A stopping execution refuses joiners, and so does one whose drains already ended: its settled hook has
           // decided and reported its outcome without this caller's work. Wait it out, then run fresh, joining the
           // successor a late doorbell starts.
           if (execution.stopping || execution.owner === undefined)
             return Deferred.await(execution.done).pipe(Effect.ignoreCause, Effect.andThen(run(key, runOptions)))
           return Deferred.await(execution.done)
-      }))
+        }
+        // Select the await while admission is atomic. A newly started execution may finish before the
+        // caller resumes outside this lock; that is not a join of an old settling execution.
+        return Deferred.await(start(key, true, "input", runOptions?.continued).done)
+      })).pipe(Effect.flatMap((selected) => selected))
 
     const wake = (key: Key, scope: Promotable = "input") =>
       admissions.withLock(key)(Effect.sync(() => {

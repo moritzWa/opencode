@@ -19,6 +19,8 @@ import { Document, Info } from "@opencode/schema/config"
 import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { Request } from "@opencode/schema/session-tool-reconcile"
 import { Agent } from "@opencode/schema/agent"
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { and, eq } from "drizzle-orm"
 import { Deferred, Effect, Exit, Fiber, Layer, Schema } from "effect"
@@ -40,7 +42,7 @@ const fixture = Effect.gen(function* () {
   const request: Request = { sessionID: Session.ID.create(), assistantMessageID: SessionMessage.ID.create(), callID: "verified-call", verified: true, evidence: "Read the external receipt and matched the operation ID", outcome: { status: "success", text: "Receipt confirms completion" } }
   yield* db.insert(ProjectTable).values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] }).run()
   yield* db.insert(SessionTable).values({ id: request.sessionID, project_id: Project.ID.global, slug: "orphan", directory: "/project", version: "test" }).run()
-  yield* bus.publish(SessionEvent.Step.Started, { sessionID: request.sessionID, assistantMessageID: request.assistantMessageID, agent: Agent.defaultID, model: { providerID: "test", id: "test" }, started: 0 })
+  yield* bus.publish(SessionEvent.Step.Started, { sessionID: request.sessionID, assistantMessageID: request.assistantMessageID, agent: Agent.defaultID, model: { providerID: Provider.ID.make("test"), id: Model.ID.make("test") }, started: 0 })
   const call = { sessionID: request.sessionID, assistantMessageID: request.assistantMessageID, id: request.callID }
   yield* bus.publish(SessionEvent.Tool.Input.Started, { ...call, name: "receipt_writer" })
   yield* bus.publish(SessionEvent.Tool.Input.Ended, { ...call, text: "{"operation":"original"}" })
@@ -154,7 +156,7 @@ it.effect("retained marker does not make a different terminal outcome an exact r
   yield* state.make()(state.request)
   const message = yield* state.read
   if (message.type !== "assistant") return yield* Effect.die("missing assistant")
-  const content = message.content.map((part) => part.type === "tool" && part.state.status === "completed" ? { ...part, state: { ...part.state, content: [{ type: "text" as const, text: "Different actual outcome" }] } } : part)
+  const content = message.content.map((part) => part.type === "tool" && part.state.status === "completed" ? { ...part, state: { ...part.state, content: [{ type: "text", text: "Different actual outcome" }] as const } } : part)
   yield* state.bus.publish(SessionEvent.MessageContentUpdated, { sessionID: state.request.sessionID, messageID: state.request.assistantMessageID, content: Schema.encodeSync(Schema.Array(SessionMessage.AssistantContent))(content) })
   expect(Exit.isFailure(yield* state.make()(state.request).pipe(Effect.exit))).toBe(true)
 }))
@@ -178,4 +180,33 @@ withoutLog.effect("default event-log mode rejects an ordinary result with spoofe
   yield* state.bus.publish(SessionEvent.Tool.Success, { sessionID: state.request.sessionID, assistantMessageID: state.request.assistantMessageID, id: state.request.callID, executed: true, content: [{ type: "text", text: "Receipt confirms completion" }], metadata: { operatorReconciliation: { verified: true, evidence: state.request.evidence, outcome: state.request.outcome } } })
   expect(Exit.isFailure(yield* state.make()(state.request).pipe(Effect.exit))).toBe(true)
   expect(yield* state.read).toMatchObject({ content: [{ state: { status: "completed", metadata: {} } }] })
+}))
+
+it.effect("a concurrent revert cannot turn reconciliation into a successful no-op publication", () => Effect.gen(function* () {
+  const state = yield* fixture
+  const probing = yield* Deferred.make<void>()
+  const release = yield* Deferred.make<void>()
+  const reconcile = state.make(() => Deferred.succeed(probing, undefined).pipe(Effect.andThen(Deferred.await(release))))
+  const mutation = yield* reconcile(state.request).pipe(Effect.exit, Effect.forkChild)
+  yield* Deferred.await(probing)
+  yield* state.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: state.request.sessionID, to: state.request.assistantMessageID })
+  yield* Deferred.succeed(release, undefined)
+  expect(Exit.isFailure(yield* Fiber.join(mutation))).toBe(true)
+  expect(yield* state.terminals).toHaveLength(0)
+}))
+
+it.effect("a concurrently edited running input aborts the operator transaction", () => Effect.gen(function* () {
+  const state = yield* fixture
+  const probing = yield* Deferred.make<void>()
+  const release = yield* Deferred.make<void>()
+  const mutation = yield* state.make(() => Deferred.succeed(probing, undefined).pipe(Effect.andThen(Deferred.await(release))))(state.request).pipe(Effect.exit, Effect.forkChild)
+  yield* Deferred.await(probing)
+  const message = yield* state.read
+  if (message.type !== "assistant") return yield* Effect.die("missing assistant")
+  const content = message.content.map((part) => part.type === "tool" && part.state.status === "running" ? { ...part, state: { ...part.state, input: { operation: "changed" } } } : part)
+  yield* state.bus.publish(SessionEvent.MessageContentUpdated, { sessionID: state.request.sessionID, messageID: state.request.assistantMessageID, content: Schema.encodeSync(Schema.Array(SessionMessage.AssistantContent))(content) })
+  yield* Deferred.succeed(release, undefined)
+  expect(Exit.isFailure(yield* Fiber.join(mutation))).toBe(true)
+  expect(yield* state.terminals).toHaveLength(0)
+  expect(yield* state.read).toMatchObject({ content: [{ state: { status: "running", input: { operation: "changed" } } }] })
 }))
