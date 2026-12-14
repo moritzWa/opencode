@@ -20,10 +20,10 @@ export const makePersistentPtyHandoff = Effect.fn("PersistentPtyHandoff.make")(f
    */
   readonly prepare?: () => Effect.Effect<unknown>
   /**
-   * Runs when the handoff fails after `prepare` may have saved scripts, cancelling those runs since no next server is
-   * coming. Defaults to Code Mode's saved-script discard.
+   * Explicit shutdown cancels saved scripts. Preparation failure rolls them back instead.
    */
   readonly discard?: () => Effect.Effect<void>
+  readonly rollback?: () => Effect.Effect<void>
   /**
    * The daemon handoff's share of the client's request budget. Defaults to 1s when `prepare` reports scripts to save,
    * and to no cap otherwise so a slower restart with only terminals behaves as before. `null` disables the cap.
@@ -31,20 +31,24 @@ export const makePersistentPtyHandoff = Effect.fn("PersistentPtyHandoff.make")(f
   readonly timeout?: Duration.Input | null
 }) {
   let invalidate: Effect.Effect<void> | undefined
-  // A failed or abandoned handoff leaves no signal and no saved scripts behind, so a retry starts from nothing.
-  const reset = Effect.uninterruptible(
-    Effect.gen(function* () {
-      // Clear the signal before cancelling saved scripts: a run released by that cancel settles as failed work
-      // instead of treating the handoff as one the next server will take over.
-      yield* Effect.sync(() => input.handoff.clear())
-      yield* Effect.ignoreCause((input.discard ?? (() => CodeModeTool.discardSaved))())
-      yield* Effect.suspend(() => invalidate ?? Effect.void)
-    }),
-  )
+  // Failure resumes original waiters; only an explicit shutdown discards their work.
+  const reset = (discard: boolean) =>
+    Effect.uninterruptible(
+      Effect.gen(function* () {
+        // A rolled-back script can start again only after the handoff refusal signal is cleared.
+        yield* Effect.sync(() => input.handoff.clear())
+        yield* Effect.ignoreCause(
+          discard
+            ? (input.discard ?? (() => CodeModeTool.discardSaved))()
+            : (input.rollback ?? (() => CodeModeTool.rollbackHandoff))(),
+        )
+        yield* Effect.suspend(() => invalidate ?? Effect.void)
+      }),
+    )
   const run = Effect.gen(function* () {
     // Whatever the PTY state, this server is handing its Code Mode scripts to the next one.
     yield* Effect.sync(() => input.handoff.begin())
-    const preparedScripts = yield* (input.prepare ?? (() => CodeModeTool.suspendAll))()
+    const preparedScripts = yield* (input.prepare ?? (() => CodeModeTool.prepareHandoff))()
     // Saving Code Mode scripts is what makes the client's budget tight; without that work the daemon may take as long
     // as it did before this signal existed.
     const timeout = input.timeout === undefined ? (preparedScripts === true ? PTY_TIMEOUT : null) : input.timeout
@@ -64,14 +68,14 @@ export const makePersistentPtyHandoff = Effect.fn("PersistentPtyHandoff.make")(f
     const handoff = yield* withinBudget
     return { handoff }
   }).pipe(
-    // A failed or abandoned handoff must not leave scripts thinking the next server will take them.
-    Effect.onExit((exit) => (Exit.isFailure(exit) ? reset : Effect.void)),
+    // A failed or abandoned request restores the original work instead of cancelling it.
+    Effect.onExit((exit) => (Exit.isFailure(exit) ? reset(false) : Effect.void)),
   )
   const [handoff, invalidated] = yield* Effect.cachedInvalidateWithTTL(run, ServerHandoff.TTL)
   invalidate = invalidated
   return {
     handoff,
     /** The client's fallback after a failed handoff: no ticket, no signal, and a later request starts over. */
-    shutdown: reset,
+    shutdown: reset(true),
   }
 })

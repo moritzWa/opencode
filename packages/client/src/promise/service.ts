@@ -102,12 +102,17 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
 /** Stop the registered local service. */
 export async function stop(options: StopOptions = {}) {
   const info = await read(options.file)
+  if (options.expectedPID !== undefined && info?.pid !== options.expectedPID)
+    throw new Error("Service registration changed before restart")
   // Terminal handoff is best-effort; it must never keep the old service running.
   await (
-    options.pty === "handoff" && info !== undefined
-      ? PtyHandoff.prepare(options.file ?? fallback(), info, defaultEnsureTiming.requestTimeout)
+    (options.safe || options.pty === "handoff") && info !== undefined
+      ? PtyHandoff.prepare(options.file ?? fallback(), info, defaultEnsureTiming.requestTimeout, options.safe)
       : PtyHandoff.clear(options.file ?? fallback())
-  ).catch((cause: unknown) => console.warn("Failed to prepare persistent terminals for replacement", cause))
+  ).catch((cause: unknown) => {
+    if (options.safe) throw cause
+    console.warn("Failed to prepare persistent terminals for replacement", cause)
+  })
   if (info !== undefined) await terminate(info, options, ensureTiming(options))
 }
 

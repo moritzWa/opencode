@@ -3215,6 +3215,7 @@ declare module "opencode:plugin" {
     }
     capabilities?: {
       persistentPty?: boolean | null
+      transactionalHandoff?: boolean | null
       tuiSessionSelect?: boolean | null
       tuiExecuteCommand?: boolean | null
     } | null

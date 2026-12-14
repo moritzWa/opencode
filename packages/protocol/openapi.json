@@ -28794,6 +28794,16 @@
                       }
                     ]
                   },
+                  "transactionalHandoff": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "tuiSessionSelect": {
                     "anyOf": [
                       {

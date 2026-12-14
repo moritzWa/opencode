@@ -15,6 +15,7 @@ const make = (
     readonly timeout?: Duration.Input | null
     readonly prepare?: () => Effect.Effect<unknown>
     readonly discard?: () => Effect.Effect<void>
+    readonly rollback?: () => Effect.Effect<void>
   } = {},
 ) =>
   makePersistentPtyHandoff({
@@ -60,7 +61,7 @@ describe("persistent PTY handoff endpoint", () => {
     }),
   )
 
-  it.effect("clears the signal before it discards the scripts a failed handoff saved", () =>
+  it.effect("clears the signal before rolling back scripts a failed handoff saved", () =>
     Effect.gen(function* () {
       const signal = yield* ServerHandoff.make({ ttl: Duration.seconds(10) })
       const order: string[] = []
@@ -70,16 +71,16 @@ describe("persistent PTY handoff endpoint", () => {
         signal,
         {
           prepare: () => Effect.sync(() => void order.push("prepare")),
-          discard: () =>
+          rollback: () =>
             Effect.sync(() => {
-              order.push("discard")
+              order.push("rollback")
               activeWhileDiscarding.push(signal.active())
             }),
         },
       )
 
       expect(Exit.isFailure(yield* Effect.exit(endpoint.handoff))).toBe(true)
-      expect(order).toEqual(["prepare", "discard"])
+      expect(order).toEqual(["prepare", "rollback"])
       // The signal is cleared first, so a run released by the discard settles as failed work rather than staying
       // unsettled as if the next server were still taking it over.
       expect(activeWhileDiscarding).toEqual([false])

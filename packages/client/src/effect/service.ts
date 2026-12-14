@@ -129,12 +129,20 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
 /** Stop the registered local service. */
 export const stop = Effect.fn("service.stop")(function* (options: StopOptions = {}) {
   const info = yield* read(options.file)
+  if (options.expectedPID !== undefined && info?.pid !== options.expectedPID)
+    return yield* Effect.fail(new Error("Service registration changed before restart"))
   // Terminal handoff is best-effort; it must never keep the old service running.
   yield* Effect.tryPromise(() =>
-    options.pty === "handoff" && info !== undefined
-      ? PtyHandoff.prepare(options.file ?? fallback(), info, defaultEnsureTiming.requestTimeout)
+    (options.safe || options.pty === "handoff") && info !== undefined
+      ? PtyHandoff.prepare(options.file ?? fallback(), info, defaultEnsureTiming.requestTimeout, options.safe)
       : PtyHandoff.clear(options.file ?? fallback()),
-  ).pipe(Effect.catch((cause) => Effect.logWarning("Failed to prepare persistent terminals for replacement", cause)))
+  ).pipe(
+    Effect.catch((cause) =>
+      options.safe
+        ? Effect.fail(cause)
+        : Effect.logWarning("Failed to prepare persistent terminals for replacement", cause),
+    ),
+  )
   if (info !== undefined) yield* terminate(info, options, ensureTiming(options))
 })
 

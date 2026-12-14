@@ -16,11 +16,11 @@ const HANDOFF_TIMEOUT = 3_000
 
 /**
  * Publish the ticket before stopping its owner so every replacement contender can adopt it.
- * Never throws: terminals are best-effort, so any failure replaces the service without a handoff.
+ * Best-effort by default. Strict callers propagate failures without destructive shutdown fallback.
  */
-export async function prepare(file: string, info: Info, timeout: number) {
+export async function prepare(file: string, info: Info, timeout: number, strict = false) {
   const existing = await read(file)
-  if (existing !== undefined && existing.expiresAt > Date.now() && same(existing.source, info)) return
+  if (!strict && existing !== undefined && existing.expiresAt > Date.now() && same(existing.source, info)) return
   const { OpenCode } = await import("./promise/index.js")
   const client = OpenCode.make({
     baseUrl: info.url,
@@ -29,6 +29,14 @@ export async function prepare(file: string, info: Info, timeout: number) {
       auth: info.password === undefined ? undefined : { type: "basic", username: "opencode", password: info.password },
     }),
   })
+  if (strict) {
+    const status = await client.server.info({ signal: AbortSignal.timeout(timeout) })
+    if (status.capabilities?.transactionalHandoff !== true)
+      throw new Error(
+        "The source server does not support transactional handoff. Safe restart refused before touching running work.",
+      )
+  }
+  if (existing !== undefined && existing.expiresAt > Date.now() && same(existing.source, info)) return
   const handoff = await client.experimental.persistentPty
     .handoff({ signal: AbortSignal.timeout(Math.max(timeout, HANDOFF_TIMEOUT)) })
     .then(parse)
@@ -36,6 +44,7 @@ export async function prepare(file: string, info: Info, timeout: number) {
       // Another caller may already have prepared and stopped this server.
       const concurrent = await read(file)
       if (concurrent !== undefined && concurrent.expiresAt > Date.now() && same(concurrent.source, info)) return
+      if (strict) throw cause
       console.warn(
         "Background service cannot hand off persistent terminals; shutting them down before replacement",
         cause,
@@ -44,9 +53,14 @@ export async function prepare(file: string, info: Info, timeout: number) {
       return null
     })
   if (handoff === undefined) return
-  await publish(file, info, handoff).catch((cause: unknown) =>
-    console.warn("Failed to publish persistent terminal handoff", cause),
-  )
+  await publish(file, info, handoff).catch((cause: unknown) => {
+    if (strict)
+      throw new Error(
+        "Handoff was prepared but its ticket could not be published. The original server was not stopped. Code Mode scripts may be parked; retry the same safe restart after restoring write access to the service directory.",
+        { cause },
+      )
+    console.warn("Failed to publish persistent terminal handoff", cause)
+  })
 }
 
 function parse(body: unknown) {

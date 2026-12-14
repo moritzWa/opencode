@@ -1,6 +1,7 @@
 // A direct durable tool call across a graceful restart: server 1 saves the call's data and hands over mid-call, server 2
 // waits on the saved data in the background and tells the session how it ended.
 import { describe, expect } from "bun:test"
+import { NodeFileSystem } from "@effect/platform-node"
 import { readdir, stat } from "node:fs/promises"
 import path from "path"
 import { Context, Deferred, Effect, Exit, Layer, Option, Schema, Scope, Stream } from "effect"
@@ -40,6 +41,7 @@ import { Environment } from "@opencode/core/environment/index"
 import { Flag } from "@opencode/core/flag"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
+import { RestartRecovery } from "@opencode/util/restart-recovery"
 import { eq } from "drizzle-orm"
 import { JobTable } from "@opencode/core/job/sql"
 import { SessionInboxTable, SessionPartTable, SessionTable } from "@opencode/core/session/sql"
@@ -51,6 +53,7 @@ import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
 import { languageModel } from "../../ai/test/lib/model"
+import { makePersistentPtyHandoff } from "../../server/src/handlers/persistent-pty-handoff"
 
 const it = testEffect(tempGlobalLayer)
 
@@ -105,6 +108,7 @@ const makeWorld = (fullCodemode = true) =>
       snapshot?: Layer.Layer<Snapshot.Service>,
       version?: string,
       flags = flagOn ? "full_codemode" : undefined,
+      codeSnapshots?: Layer.Layer<CodeModeSnapshots.Service>,
     ) =>
       Layer.buildWithScope(
         // The fake tool is a durable tool that does not survive a restart, as on a flag-off server.
@@ -131,6 +135,7 @@ const makeWorld = (fullCodemode = true) =>
               Watcher.node.replace(Watcher.configured({ enabled: false })),
               ...(snapshot ? [Snapshot.node.replace(snapshot)] : []),
               ...(version ? [App.node.replace(App.layer({ version }))] : []),
+              ...(codeSnapshots ? [CodeModeSnapshotFile.node.replace(codeSnapshots)] : []),
               offlineModels,
               model,
             ],
@@ -168,9 +173,28 @@ const makeWorld = (fullCodemode = true) =>
       db,
       daemon,
       cache: path.join(root, "cache"),
+      state: path.join(root, "state"),
+      recovery: { file: path.join(root, "state", "service.json"), id: "successor", pid: process.pid },
     }
   })
 const world = makeWorld()
+const writeScope = (built: Effect.Success<typeof world>, id: string, sessions: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    yield* Effect.promise(() =>
+      Bun.write(built.recovery.file, JSON.stringify({ ...built.recovery, url: "http://127.0.0.1:12345" })),
+    )
+    yield* RestartRecovery.write(built.state, {
+      scope: { version: 1, id, sessions },
+      sourcePID: 2147483647,
+      sourceID: "retired-source",
+      sourceURL: "http://127.0.0.1:12345",
+      serviceFile: built.recovery.file,
+      losses: {},
+      complete: false,
+    })
+  })
+const recoverPlanned = (built: Effect.Success<typeof world>, restart: SessionRestart.Interface) =>
+  restart.resumeSuspendedSessions.pipe(Effect.provideService(RestartRecovery.Current, built.recovery))
 
 // A durable tool whose `start` saves a token and whose `wait` settles once the test releases its gate.
 const fake = () => {
@@ -839,6 +863,218 @@ const fakeSlow = (gate: Deferred.Deferred<void>, codemode = true) => {
 }
 
 describe("Code Mode scripts across a graceful restart", () => {
+  it.live("reports nonresumable POST jobs once only to scoped owners without replaying requests", () =>
+    Effect.gen(function* () {
+      const built = yield* world
+      const requests: string[] = []
+      const server = Bun.serve({
+        port: 0,
+        fetch: (request) => {
+          requests.push(`${request.method} ${new URL(request.url).pathname}`)
+          return new Promise<Response>((resolve) =>
+            request.signal.addEventListener("abort", () => resolve(new Response("aborted")), { once: true }),
+          )
+        },
+      })
+      yield* Effect.addFinalizer(() => Effect.promise(() => server.stop(true)))
+      const first = yield* Scope.make()
+      const one = yield* built.server(first)
+      yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
+      const sessions = Context.get(one, Session.Service)
+      const owners = yield* Effect.forEach(
+        [
+          { name: "visible", count: 2 },
+          { name: "hidden", count: 1 },
+          { name: "archived", count: 1 },
+          { name: "stopped", count: 1 },
+        ],
+        (owner) => create(sessions, built.project).pipe(Effect.map((session) => ({ ...owner, session }))),
+      )
+      const issued = new Set<string>()
+      yield* built.llm.serve((request) => {
+        const owner = owners.find((owner) => JSON.stringify(request.messages).includes(`post-owner-${owner.name}`))
+        if (!owner || issued.has(owner.name) || !request.tools.some((tool) => tool.name === "execute"))
+          return TestLLM.text("Done", "done")
+        issued.add(owner.name)
+        return TestLLM.toolCalls(
+          ...Array.from({ length: owner.count }, (_, index) =>
+            StreamEvent.toolCall({
+              id: `post-${owner.name}-${index}`,
+              name: "execute",
+              input: {
+                code: `return await fetch(${JSON.stringify(`${server.url}hold/${owner.name}/${index}`)}, {method: "POST"}).then(r => r.text())`,
+                background: true,
+              },
+            }),
+          ),
+        )
+      })
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(
+        Effect.provide(Context.get(one, LocationServiceMap.Service).get(owners[0]!.session.location)),
+      )
+      for (const owner of owners) {
+        yield* sessions.prompt({ sessionID: owner.session.id, text: `post-owner-${owner.name}` })
+        yield* sessions.wait(owner.session.id)
+      }
+      yield* until(() => requests.length === 5)
+      yield* waitFor(() => Effect.map(built.db.select().from(JobTable).all(), (rows) => rows.length === 5))
+      for (const owner of owners) yield* sessions.wait(owner.session.id)
+      const visible = owners[0]!.session
+      yield* writeScope(built, "nonresumable-post", [visible.id])
+      const archived = owners.find((owner) => owner.name === "archived")!.session
+      yield* built.db
+        .update(SessionTable)
+        .set({ time_archived: Date.now() })
+        .where(eq(SessionTable.id, archived.id))
+        .run()
+      const before = (yield* built.llm.requests()).length
+      const refused = yield* makePersistentPtyHandoff({
+        pty: {
+          handoff: () =>
+            Effect.fail(new PersistentPty.UnavailableError({ message: "daemon refused after classifying host work" })),
+        },
+        handoff: Context.get(one, ServerHandoff.Service),
+      })
+      expect(Exit.isFailure(yield* Effect.exit(refused.handoff.pipe(Effect.provide(one))))).toBe(true)
+      expect(requests).toHaveLength(5)
+      expect((yield* built.llm.requests()).length).toBe(before)
+      const endpoint = yield* makePersistentPtyHandoff({
+        pty: Context.get(one, PersistentPty.Service),
+        handoff: Context.get(one, ServerHandoff.Service),
+      })
+      expect(Exit.isSuccess(yield* Effect.exit(endpoint.handoff.pipe(Effect.provide(one))))).toBe(true)
+      expect(requests).toHaveLength(5)
+      yield* Scope.close(first, Exit.void)
+      expect((yield* built.db.select().from(JobTable).all()).map((row) => row.status)).toEqual(Array(5).fill("running"))
+      // The real successor is a new process. Clear only process-local handoff reservations in this shared-process fixture.
+      yield* CodeModeTool.rollbackHandoff
+      const second = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+      const two = yield* built.server(second)
+      const recovered = Context.get(two, Session.Service)
+      yield* recoverPlanned(built, Context.get(two, SessionRestart.Service))
+      yield* waitFor(() =>
+        Effect.map(recovered.context(visible.id), (messages) =>
+          messages.some(
+            (message) => message.type === "synthetic" && message.metadata?.restartID === "nonresumable-post",
+          ),
+        ),
+      )
+      yield* recovered.wait(visible.id)
+      const ledger = yield* RestartRecovery.read(built.state, built.recovery.file, "nonresumable-post")
+      expect(Object.keys(ledger?.losses ?? {})).toEqual([visible.id])
+      expect(Object.keys(ledger?.losses[visible.id] ?? {})).toHaveLength(2)
+      expect((yield* built.llm.requests()).length).toBe(before + 1)
+      expect(requests.toSorted()).toEqual(
+        [
+          "POST /hold/visible/0",
+          "POST /hold/visible/1",
+          "POST /hold/hidden/0",
+          "POST /hold/archived/0",
+          "POST /hold/stopped/0",
+        ].toSorted(),
+      )
+      for (const owner of owners.slice(1))
+        expect((yield* recovered.context(owner.session.id)).filter((message) => message.type === "synthetic")).toEqual(
+          [],
+        )
+      yield* recoverPlanned(built, Context.get(two, SessionRestart.Service))
+      expect((yield* built.llm.requests()).length).toBe(before + 1)
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
+  )
+  for (const failure of ["daemon-after-park", "snapshot-write"] as const) {
+    it.live(`rolls back ${failure} without failing the original script waiter or cancelling its shell`, () =>
+      Effect.gen(function* () {
+        const built = yield* world
+        const memory = CodeModeSnapshots.memory()
+        let writes = 0
+        let daemonPrepares = 0
+        const snapshots =
+          failure === "snapshot-write"
+            ? Layer.succeed(CodeModeSnapshots.Service, {
+                ...memory,
+                write: (runID: string) =>
+                  Effect.sync(() => writes++).pipe(
+                    Effect.andThen(
+                      Effect.fail(new CodeModeSnapshots.WriteError({ runID, cause: new Error("disk full") })),
+                    ),
+                  ),
+              })
+            : undefined
+        let steps = 0
+        yield* built.llm.serve((request) =>
+          request.tools.some((tool) => tool.name === "execute") && steps++ === 0
+            ? TestLLM.toolCalls(
+                StreamEvent.toolCall({
+                  id: "call-transaction",
+                  name: "execute",
+                  input: { code: 'return await tools.shell({command: "sleep 60"})' },
+                }),
+              )
+            : TestLLM.text("Done", "done"),
+        )
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const app = yield* built.server(scope, true, undefined, undefined, undefined, snapshots)
+        const sessions = Context.get(app, Session.Service)
+        const session = yield* create(sessions, built.project)
+        yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(
+          Effect.provide(Context.get(app, LocationServiceMap.Service).get(session.location)),
+        )
+        yield* sessions.prompt({ sessionID: session.id, text: "run a shell" })
+        yield* until(
+          () => built.daemon.processes.length === 1 && built.daemon.waiters(built.daemon.processes[0]!.id) > 0,
+        ).pipe(
+          Effect.onError(() =>
+            sessions.context(session.id).pipe(
+              Effect.flatMap((messages) => Effect.logError(JSON.stringify(messages))),
+              Effect.orDie,
+            ),
+          ),
+        )
+        const command = built.daemon.processes[0]!
+        const endpoint = yield* makePersistentPtyHandoff({
+          pty: {
+            handoff: () =>
+              Effect.gen(function* () {
+                daemonPrepares++
+                const parts = yield* toolParts(sessions, session.id).pipe(Effect.orDie)
+                expect(
+                  savedData(parts).some((data) => typeof data.runID === "string" && CodeModeTool.savedRun(data.runID)),
+                ).toBe(true)
+                return yield* Effect.fail(new PersistentPty.UnavailableError({ message: "failure after parking" }))
+              }),
+          },
+          handoff: Context.get(app, ServerHandoff.Service),
+        })
+        expect(Exit.isFailure(yield* Effect.exit(endpoint.handoff.pipe(Effect.provide(app))))).toBe(true)
+        expect(daemonPrepares).toBe(failure === "daemon-after-park" ? 1 : 0)
+        expect(writes).toBe(failure === "snapshot-write" ? 1 : 0)
+        yield* waitFor(() =>
+          Effect.map(toolParts(sessions, session.id), (parts) =>
+            savedData(parts).every((data) => typeof data.runID !== "string" || !CodeModeTool.savedRun(data.runID)),
+          ),
+        )
+        expect(command.lifecycle.status).toBe("running")
+        expect(built.daemon.ops).not.toContain("signal")
+        expect(
+          (yield* toolParts(sessions, session.id)).find((part) => part.id === "call-transaction")?.state.status,
+        ).toBe("running")
+        expect(steps).toBe(1)
+        built.daemon.output(command.id, "original command completed")
+        built.daemon.exit(command.id, 0)
+        yield* until(() => steps === 2)
+        yield* sessions.wait(session.id)
+        expect(
+          (yield* toolParts(sessions, session.id)).filter(
+            (part) => part.id === "call-transaction" && part.state.status === "completed",
+          ),
+        ).toHaveLength(1)
+        expect(built.daemon.processes).toHaveLength(1)
+        expect(built.daemon.ops).not.toContain("signal")
+      }),
+    )
+  }
   // A handoff can leave the job's recovery row for the next server. The foreground job's row is not written here,
   // so the pending-job tests add it.
   const insertRecoveryRow = (
@@ -915,6 +1151,16 @@ describe("Code Mode scripts across a graceful restart", () => {
       yield* sessions.prompt({ sessionID: session.id, text: "run it" })
       const slow = scripts.filter((script) => script.code.includes("tools.fake_slow"))
       yield* until(() => tool.waits.length === slow.length)
+      // Tool wait starts before its run ID is projected onto the call. Await the durable evidence too.
+      yield* waitFor(() =>
+        Effect.map(
+          toolParts(sessions, session.id),
+          (parts) =>
+            savedData(parts.filter((part) => part.name === "execute" && part.state.status === "running")).filter(
+              (data) => typeof data.runID === "string",
+            ).length === slow.length,
+        ),
+      )
       // A script that does not wait settles before the handoff, leaving only the waiting calls running.
       yield* waitFor(() =>
         Effect.map(toolParts(sessions, session.id), (parts) =>
@@ -966,7 +1212,7 @@ describe("Code Mode scripts across a graceful restart", () => {
       const located = Context.get(app, LocationServiceMap.Service).get(session.location)
       if (activation) yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(located))
       if (registerTool) yield* tool.register(located, second)
-      return { app, sessions, services: located }
+      return { app, sessions, services: located, scope: second }
     })
 
   // A dead worker's saved execute run is discarded through the execute cancel, so the work it had running stops even
@@ -1227,6 +1473,108 @@ describe("Code Mode scripts across a graceful restart", () => {
       expect(Option.isNone(yield* store.read(runID))).toBe(true)
       expect(tool.cancels).toEqual([{ token: "work-1" }])
     }),
+  )
+
+  it.live("aggregates scoped lost scripts once and replaces native continuation across retry", () =>
+    Effect.gen(function* () {
+      const built = yield* world
+      const gate = yield* Deferred.make<void>()
+      const { tool, session, calls, store } = yield* bootScript(built, gate, [
+        { callID: "call-execute-1", code: "return await tools.fake_slow({})" },
+        { callID: "call-execute-2", code: "return await tools.fake_slow({})" },
+      ])
+      for (const call of calls) {
+        yield* store.remove(call.runID)
+        yield* insertRecoveryRow(built.db, session.id, call.runID)
+      }
+      yield* writeScope(built, "aggregate-retry", [session.id])
+      yield* built.llm.serve(() => Stream.never)
+      const crashed = yield* bootNext(built, session, tool)
+      const before = (yield* built.llm.requests()).length
+      yield* recoverPlanned(built, Context.get(crashed.app, SessionRestart.Service))
+      yield* waitFor(() => Effect.map(built.llm.requests(), (requests) => requests.length > before))
+      // Crash after admission and ledger completion while the original execution claim is still held.
+      // The next boot must enrich that same native continuation rather than append a generic Continue.
+      yield* Scope.close(crashed.scope, Exit.void)
+      yield* built.llm.serve(() => TestLLM.text("Done", "done"))
+      const { app, sessions } = yield* bootNext(built, session, tool)
+      const recovery = Context.get(app, SessionRestart.Service)
+      yield* recoverPlanned(built, recovery)
+      yield* waitFor(() => Effect.map(built.llm.requests(), (requests) => requests.length > before + 1))
+      yield* waitFor(() =>
+        Effect.map(sessions.context(session.id), (messages) =>
+          messages.some((message) => message.type === "synthetic" && message.metadata?.restartID === "aggregate-retry"),
+        ),
+      )
+      yield* sessions.wait(session.id)
+      const messages = yield* sessions.context(session.id)
+      const notices = messages
+        .filter((message) => message.type === "synthetic")
+        .filter((message) => message.metadata?.restartID === "aggregate-retry")
+      expect(notices).toHaveLength(1)
+      expect(notices[0]?.text).toContain("Do not repeat completed sends")
+      for (const call of calls) expect(notices[0]?.text).toContain(call.runID)
+      expect(
+        messages.filter((message) => message.type === "synthetic" && message.metadata?.notice === "restart"),
+      ).toHaveLength(1)
+      // Simulate a crash after admission, before the final ledger acknowledgement. The same ID must reconcile.
+      const ledger = yield* RestartRecovery.read(built.state, built.recovery.file, "aggregate-retry")
+      expect(ledger?.complete).toBe(true)
+      if (!ledger) throw new Error("Missing restart ledger")
+      yield* RestartRecovery.write(built.state, { ...ledger, complete: false })
+      const requests = yield* built.llm.requests()
+      yield* recoverPlanned(built, recovery)
+      yield* sessions.wait(session.id)
+      expect((yield* built.llm.requests()).length).toBe(requests.length)
+      expect(
+        (yield* sessions.context(session.id)).filter(
+          (message) => message.type === "synthetic" && message.metadata?.restartID === "aggregate-retry",
+        ),
+      ).toHaveLength(1)
+      expect(tool.starts).toEqual(["work-1", "work-1"])
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
+  )
+
+  it.live("does not wake or send a loss continuation outside the restart scope", () =>
+    Effect.gen(function* () {
+      const built = yield* world
+      const gate = yield* Deferred.make<void>()
+      const { tool, session, calls, store } = yield* bootScript(built, gate)
+      yield* store.remove(calls[0]!.runID)
+      yield* insertRecoveryRow(built.db, session.id, calls[0]!.runID)
+      // A manually stopped owner has no execution claim, even if it still has a job row.
+      yield* built.db.update(SessionTable).set({ time_suspended: null }).where(eq(SessionTable.id, session.id)).run()
+      yield* writeScope(built, "excluded-owner", [])
+      const { app, sessions } = yield* bootNext(built, session, tool)
+      const requests = yield* built.llm.requests()
+      yield* recoverPlanned(built, Context.get(app, SessionRestart.Service))
+      expect((yield* RestartRecovery.read(built.state, built.recovery.file, "excluded-owner"))?.losses).toEqual({})
+      expect((yield* sessions.context(session.id)).filter((message) => message.type === "synthetic")).toEqual([])
+      expect((yield* built.llm.requests()).length).toBe(requests.length)
+      expect(tool.starts).toEqual(["work-1"])
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
+  )
+
+  it.live("a surviving scoped script gets its result but no lost-job continuation", () =>
+    Effect.gen(function* () {
+      const built = yield* world
+      const gate = yield* Deferred.make<void>()
+      const { tool, session, calls } = yield* bootScript(built, gate)
+      yield* insertRecoveryRow(built.db, session.id, calls[0]!.runID)
+      yield* writeScope(built, "survivor", [session.id])
+      const { app, sessions } = yield* bootNext(built, session, tool)
+      yield* recoverPlanned(built, Context.get(app, SessionRestart.Service))
+      yield* until(() => tool.waits.length === 2)
+      yield* Deferred.succeed(gate, undefined)
+      yield* waitFor(() => Effect.map(codeModeNotices(sessions, session.id), (notices) => notices.length === 1))
+      expect((yield* RestartRecovery.read(built.state, built.recovery.file, "survivor"))?.losses).toEqual({})
+      expect(
+        (yield* sessions.context(session.id)).filter(
+          (message) => message.type === "synthetic" && message.metadata?.restartID === "survivor",
+        ),
+      ).toEqual([])
+      expect(tool.starts).toEqual(["work-1"])
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
   )
 
   it.live("reports a codemode job interrupted when its snapshot is missing", () =>

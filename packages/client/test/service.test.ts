@@ -15,6 +15,20 @@ import { accelerate } from "./fixture/service-timing"
 const ensure = accelerate(Service.ensure)
 const stop = accelerate(Service.stop)
 
+test("safe Effect stop keeps the source running on a failed handoff", async () => {
+  await using fixture = await serviceFixture()
+  const server = fixture.spawn("handoff-broken")
+  await fixture.waitForFile()
+  const original = await Bun.file(fixture.registration).json()
+  await expect(
+    run(Service.stop({ file: fixture.registration, safe: true, expectedPID: original.pid })),
+  ).rejects.toThrow()
+  expect(server.exitCode).toBeNull()
+  expect(await fixture.signal()).toBeUndefined()
+  expect(await Bun.file(fixture.registration + ".shutdown-request").exists()).toBe(false)
+  expect(await Bun.file(fixture.registration).json()).toEqual(original)
+})
+
 test("a concurrent same-version start cannot invalidate a resolved endpoint", async () => {
   await using fixture = await serviceFixture()
   const registration = fixture.registration

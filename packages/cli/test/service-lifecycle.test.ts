@@ -1,5 +1,6 @@
 import { NodeFileSystem } from "@effect/platform-node"
-import { Service } from "@opencode/client/effect/service"
+import { Service, type Info } from "@opencode/client/effect/service"
+import { RestartRecovery } from "@opencode/util/restart-recovery"
 import { expect, test } from "bun:test"
 import { Effect, Schema } from "effect"
 import fs from "node:fs/promises"
@@ -15,7 +16,8 @@ import { isolatedEnv } from "./fixture/environment"
 
 const entry = path.join(import.meta.dir, "../src/index.ts")
 const serviceTest = process.platform === "win32" ? test.skip : test.concurrent
-
+// Each safe-restart case owns several real servers; keep the added process load bounded on shared CI runners.
+const safeServiceTest = process.platform === "win32" ? test.skip : test
 
 serviceTest(
   "racing restarts during concurrent starts leave one new server",
@@ -117,7 +119,6 @@ serviceTest(
   120_000,
 )
 
-
 serviceTest(
   "a server that fails to boot reports the failure without respawning",
   async () => {
@@ -134,7 +135,227 @@ serviceTest(
 )
 
 type Home = Awaited<ReturnType<typeof serviceHome>>
+
+safeServiceTest(
+  "safe scoped restart targets one registration and a retried operation adopts its successor",
+  async () => {
+    await using home = await serviceHome()
+    await ensure(home)
+    const before = await settled(home)
+    const scope = path.join(home.root, "scope.json")
+    await fs.writeFile(scope, JSON.stringify({ version: 1, id: "safe-retry", sessions: [] }), { mode: 0o600 })
+    await expect(
+      cli(
+        home,
+        "service",
+        "restart",
+        "--safe",
+        "--service-file",
+        home.registration,
+        "--expected-pid",
+        String(before.pid + 1),
+      ),
+    ).rejects.toThrow("registration changed")
+    expect((await settled(home)).pid).toBe(before.pid)
+    const args = [
+      "service",
+      "restart",
+      "--safe",
+      "--service-file",
+      home.registration,
+      "--recovery-scope",
+      scope,
+      "--expected-pid",
+      String(before.pid),
+    ]
+    await cli(home, ...args)
+    const successor = await settled(home)
+    expect(successor.pid).not.toBe(before.pid)
+    await exited(before.pid)
+    await cli(home, ...args)
+    expect((await settled(home)).pid).toBe(successor.pid)
+    const ledger = await until(async () => {
+      const ledger = await Bun.file(
+        RestartRecovery.filename(path.join(home.root, "state", "opencode"), home.registration, "safe-retry"),
+      ).json()
+      return ledger.complete ? ledger : undefined
+    })
+    expect(ledger).toMatchObject({ complete: true, sourcePID: before.pid, scope: { id: "safe-retry" }, losses: {} })
+    await fs.writeFile(scope, JSON.stringify({ version: 1, id: "second-safe-operation", sessions: [] }))
+    await cli(
+      home,
+      "service",
+      "restart",
+      "--safe",
+      "--service-file",
+      home.registration,
+      "--expected-pid",
+      String(successor.pid),
+      "--recovery-scope",
+      scope,
+    )
+    const second = await settled(home)
+    expect(second.pid).not.toBe(successor.pid)
+    const secondLedger = await until(async () => {
+      const value = await Bun.file(
+        RestartRecovery.filename(path.join(home.root, "state", "opencode"), home.registration, "second-safe-operation"),
+      ).json()
+      return value.complete ? value : undefined
+    })
+    expect(secondLedger.owner).toEqual({ id: second.id, pid: second.pid })
+    await Effect.runPromise(Service.stop({ file: home.registration }).pipe(Effect.provide(NodeFileSystem.layer)))
+  },
+  120_000,
+)
+
 type Snapshot = Awaited<ReturnType<typeof snapshot>>
+
+safeServiceTest(
+  "safe restart preserves the source's dynamic endpoint instead of its different saved port",
+  async () => {
+    await using home = await serviceHome()
+    const port = await availablePort()
+    const source = Bun.spawn([process.execPath, home.entry, "serve", "--service", "--port", String(port)], {
+      env: home.env,
+      stdout: "ignore",
+      stderr: "ignore",
+    })
+    const before = await settled({ ...home, port })
+    const url = (await Bun.file(home.registration).json()).url
+    expect(new URL(url).port).toBe(String(port))
+    expect(port).not.toBe(home.port)
+    await cli(
+      home,
+      "service",
+      "restart",
+      "--safe",
+      "--service-file",
+      home.registration,
+      "--expected-pid",
+      String(before.pid),
+    )
+    const after = await Bun.file(home.registration).json()
+    expect(after.pid).not.toBe(before.pid)
+    expect((await Bun.file(home.registration).json()).url).toBe(url)
+    expect(
+      (
+        await Effect.runPromise(
+          Service.discover({ file: home.registration }).pipe(Effect.provide(NodeFileSystem.layer)),
+        )
+      )?.url,
+    ).toBe(url)
+    expect((await Bun.file(path.join(home.root, "config", "service-local.json")).json()).port).toBe(home.port)
+    await source.exited
+    await Effect.runPromise(Service.stop({ file: home.registration }).pipe(Effect.provide(NodeFileSystem.layer)))
+  },
+  120_000,
+)
+
+safeServiceTest(
+  "two safe restarts sharing state claim only their exact registration's operation",
+  async () => {
+    await using home = await serviceHome()
+    const registrations = [home.registration, path.join(path.dirname(home.registration), "second.json")]
+    const sources: Array<{ child: Bun.Subprocess; file: string; info: Info }> = []
+    for (const file of registrations) {
+      const port = await availablePort()
+      const log = path.join(home.root, `${path.basename(file)}.log`)
+      const child = Bun.spawn([process.execPath, home.entry, "serve", "--service", "--port", String(port)], {
+        env: { ...home.env, OPENCODE_SERVICE_FILE: file },
+        stdout: Bun.file(log),
+        stderr: Bun.file(log),
+      })
+      await until(() => Effect.runPromise(Service.discover({ file }).pipe(Effect.provide(NodeFileSystem.layer)))).catch(
+        async (error) => {
+          throw new Error(`${error}; exit=${child.exitCode}; ${await Bun.file(log).text()}`)
+        },
+      )
+      sources.push({ child, file, info: await Bun.file(file).json() })
+    }
+    const scope = path.join(home.root, "parallel-scope.json")
+    await fs.writeFile(scope, JSON.stringify({ version: 1, id: "parallel", sessions: [] }))
+    await Promise.all(
+      sources.map((source) =>
+        cli(
+          home,
+          "service",
+          "restart",
+          "--safe",
+          "--service-file",
+          source.file,
+          "--expected-pid",
+          String(source.info.pid),
+          "--recovery-scope",
+          scope,
+        ),
+      ),
+    )
+    for (const source of sources) {
+      const ledger = await until(async () => {
+        const value = await Bun.file(
+          RestartRecovery.filename(path.join(home.root, "state", "opencode"), source.file, "parallel"),
+        ).json()
+        return value.complete ? value : undefined
+      })
+      const successor = await Bun.file(source.file).json()
+      expect(ledger.sourcePID).toBe(source.info.pid)
+      expect(ledger.owner).toEqual({ id: successor.id, pid: successor.pid })
+      expect(successor.url).toBe(source.info.url)
+      expect(successor.pid).not.toBe(source.info.pid)
+      await source.child.exited
+      await Effect.runPromise(Service.stop({ file: source.file }).pipe(Effect.provide(NodeFileSystem.layer)))
+    }
+  },
+  120_000,
+)
+
+safeServiceTest(
+  "a safe restart retry finishes startup after its source already stopped",
+  async () => {
+    await using home = await serviceHome()
+    await ensure(home)
+    const before = await settled(home)
+    const source = await Bun.file(home.registration).json()
+    const scope = { version: 1, id: "stopped-source", sessions: [] }
+    const input = path.join(home.root, "scope.json")
+    await fs.writeFile(input, JSON.stringify(scope), { mode: 0o600 })
+    const ledgerFile = RestartRecovery.filename(path.join(home.root, "state", "opencode"), home.registration, scope.id)
+    await fs.mkdir(path.dirname(ledgerFile), { recursive: true })
+    await fs.writeFile(
+      ledgerFile,
+      JSON.stringify({
+        scope,
+        sourcePID: source.pid,
+        sourceID: source.id,
+        sourceURL: source.url,
+        serviceFile: home.registration,
+        losses: {},
+        complete: false,
+      }),
+      { mode: 0o600 },
+    )
+    await Effect.runPromise(
+      Service.stop({ file: home.registration, safe: true, expectedPID: before.pid }).pipe(
+        Effect.provide(NodeFileSystem.layer),
+      ),
+    )
+    await cli(
+      home,
+      "service",
+      "restart",
+      "--safe",
+      "--service-file",
+      home.registration,
+      "--expected-pid",
+      String(before.pid),
+      "--recovery-scope",
+      input,
+    )
+    expect((await settled(home)).pid).not.toBe(before.pid)
+    await Effect.runPromise(Service.stop({ file: home.registration }).pipe(Effect.provide(NodeFileSystem.layer)))
+  },
+  120_000,
+)
 
 async function serviceHome(options: { readonly failBoot?: boolean } = {}) {
   // Bun resolves symlinks in the entry path, so process command lines carry the real directory.
@@ -243,13 +464,18 @@ async function until<A>(read: () => Promise<A | undefined>, timeout = 30_000) {
   }
 }
 
-/** Stopping leaves no server, no state files, and a free port. */
+/** Stopping leaves no server, no state files or held restart locks, and a free port. */
 async function stopped(home: Home) {
   await Effect.runPromise(Service.stop({ file: home.registration }).pipe(Effect.provide(NodeFileSystem.layer)))
   // Allow the OS a moment to reap exited processes; `stop` itself waits for the owner to exit.
   await until(async () => ((await servers(home)).length === 0 ? true : undefined), 2_000).catch(() => undefined)
   expect(await servers(home)).toEqual([])
-  expect(await fs.readdir(path.dirname(home.registration)).catch(() => [])).toEqual([])
+  const directory = path.dirname(home.registration)
+  const entries = await fs.readdir(directory).catch(() => [])
+  // Lock acquisition retains the shared parent directory, but every released lease must be gone.
+  expect(entries.filter((name) => name !== "restart-locks")).toEqual([])
+  if (entries.some((name) => name === "restart-locks"))
+    expect(await fs.readdir(path.join(directory, "restart-locks"))).toEqual([])
   const server = Bun.serve({ hostname: "127.0.0.1", port: home.port, fetch: () => new Response() })
   await server.stop(true)
 }

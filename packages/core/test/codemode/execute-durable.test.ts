@@ -834,6 +834,7 @@ describe("execute as a durable tool", () => {
     const arrived = Promise.withResolvers<void>()
     // The first request never answers until the suspend aborts it; the resumed run's request answers at once.
     const server = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       fetch: (request) => {
         requests.push(request.method)
@@ -873,6 +874,7 @@ describe("execute as a durable tool", () => {
     const requests: Array<string> = []
     const arrived = Promise.withResolvers<void>()
     const server = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       fetch: (request) => {
         requests.push(request.method)
@@ -913,6 +915,7 @@ describe("execute as a durable tool", () => {
     const arrived = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     const server = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       fetch: async (request) => {
         requests.push(request.method)
@@ -956,6 +959,8 @@ describe("execute as a durable tool", () => {
     const store = CodeModeSnapshots.memory()
     const requests: Array<string> = []
     const server = Bun.serve({
+      // Match the address fetched below: an IPv6 ephemeral port may already belong to another IPv4 listener.
+      hostname: "127.0.0.1",
       port: 0,
       fetch: (request) => {
         requests.push(request.method)
@@ -977,17 +982,28 @@ describe("execute as a durable tool", () => {
           store,
         ),
       )
-      await first.called
-      const suspended = await runExit(CodeModeTool.suspend(data.runID), store)
-      expect(Exit.isFailure(suspended) && String(Exit.findErrorOption(suspended).pipe(Option.getOrThrow))).toContain(
-        "body is still live",
-      )
-      expect(Option.isNone(await run(store.read(data.runID), store))).toBe(true)
-      // The refused suspend leaves the run and its response alone: no snapshot, no retry of the POST.
-      expect(requests).toEqual(["POST"])
-      await run(phases.cancel(data, context), store)
+      const completion = runExit(phases.wait(data, context), store)
+      try {
+        // Report an early fetch failure instead of waiting forever for a tool the program never reached.
+        await Promise.race([
+          first.called,
+          completion.then((exit) => {
+            throw new Error(`Execution settled before slow: ${JSON.stringify(exit)}`)
+          }),
+        ])
+        const suspended = await runExit(CodeModeTool.suspend(data.runID), store)
+        expect(Exit.isFailure(suspended) && String(Exit.findErrorOption(suspended).pipe(Option.getOrThrow))).toContain(
+          "body is still live",
+        )
+        expect(Option.isNone(await run(store.read(data.runID), store))).toBe(true)
+        // The refused suspend leaves the run and its response alone: no snapshot, no retry of the POST.
+        expect(requests).toEqual(["POST"])
+      } finally {
+        await run(phases.cancel(data, context), store)
+        await completion
+      }
     } finally {
-      server.stop(true)
+      await server.stop(true)
     }
   })
 
@@ -1025,6 +1041,7 @@ describe("execute as a durable tool", () => {
     const store = CodeModeSnapshots.memory()
     const requests: Array<string> = []
     const server = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       fetch: (request) => {
         requests.push(request.method)

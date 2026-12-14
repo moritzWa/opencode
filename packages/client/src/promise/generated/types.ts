@@ -9,6 +9,7 @@ export type ServerInfo = {
   capabilities?:
     | {
         persistentPty?: boolean | undefined
+        transactionalHandoff?: boolean | undefined
         tuiSessionSelect?: boolean | undefined
         tuiExecuteCommand?: boolean | undefined
       }

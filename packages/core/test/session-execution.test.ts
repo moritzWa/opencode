@@ -1,4 +1,5 @@
 import type { FileSystem } from "@opencode/core/filesystem"
+import { NodeFileSystem } from "@effect/platform-node"
 import { describe, expect, test } from "bun:test"
 import { AIError } from "@opencode/ai/effect"
 import { Money } from "@opencode/schema/money"
@@ -2967,6 +2968,7 @@ function buildExecution(
     )
     return yield* Layer.buildWithScope(
       SessionRestart.layer(options).pipe(
+        Layer.provide(NodeFileSystem.layer),
         Layer.provideMerge(sessionLayer),
         Layer.provideMerge(Layer.fresh(SessionExecution.layer)),
         Layer.provide(Layer.succeed(Database.Service, database)),

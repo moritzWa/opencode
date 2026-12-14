@@ -1,14 +1,61 @@
 import { expect, test } from "bun:test"
+import { mkdir } from "node:fs/promises"
 import { Service, type EnsureReason } from "../src/promise/service"
-import {
-  expectNotListening,
-  serviceFixture,
-  stopSignal,
-} from "./fixture/service-fixture"
+import { expectNotListening, serviceFixture, stopSignal } from "./fixture/service-fixture"
 import { accelerate } from "./fixture/service-timing"
 
 const ensure = accelerate(Service.ensure)
 const stop = accelerate(Service.stop)
+
+test("safe stop rejects an older source before making a destructive handoff request", async () => {
+  await using fixture = await serviceFixture()
+  const source = fixture.spawn("handoff-legacy")
+  await fixture.waitForFile()
+  await expect(Service.stop({ file: fixture.registration, safe: true, expectedPID: source.pid })).rejects.toThrow(
+    "does not support transactional handoff",
+  )
+  expect(await Bun.file(fixture.registration + ".handoff-attempt").exists()).toBe(false)
+  expect(await Bun.file(fixture.registration + ".shutdown-request").exists()).toBe(false)
+  expect(source.exitCode).toBeNull()
+})
+
+test("safe stop fails closed when handoff preparation fails", async () => {
+  await using fixture = await serviceFixture()
+  const server = fixture.spawn("handoff-broken")
+  await fixture.waitForFile()
+  const original = await Bun.file(fixture.registration).json()
+  await expect(Service.stop({ file: fixture.registration, safe: true, expectedPID: original.pid })).rejects.toThrow()
+  expect(server.exitCode).toBeNull()
+  expect(await fixture.signal()).toBeUndefined()
+  expect(await Bun.file(fixture.registration + ".shutdown-request").exists()).toBe(false)
+  expect(await Bun.file(fixture.registration).json()).toEqual(original)
+  expect(await Bun.file(fixture.registration + ".pty-handoff").exists()).toBe(false)
+})
+
+test("safe stop rejects a changed source PID before handoff", async () => {
+  await using fixture = await serviceFixture()
+  const server = fixture.spawn("handoff")
+  await fixture.waitForFile()
+  await expect(Service.stop({ file: fixture.registration, safe: true, expectedPID: server.pid + 1 })).rejects.toThrow(
+    "registration changed",
+  )
+  expect(await Bun.file(fixture.registration + ".prepared").exists()).toBe(false)
+  expect(server.exitCode).toBeNull()
+})
+
+test("safe stop retains its source and explains parked scripts when ticket publication fails", async () => {
+  await using fixture = await serviceFixture()
+  const server = fixture.spawn("handoff")
+  await fixture.waitForFile()
+  await mkdir(fixture.registration + ".pty-handoff")
+  await expect(Service.stop({ file: fixture.registration, safe: true, expectedPID: server.pid })).rejects.toThrow(
+    "scripts may be parked",
+  )
+  expect(await Bun.file(fixture.registration + ".prepared").exists()).toBe(true)
+  expect(await Bun.file(fixture.registration + ".shutdown-request").exists()).toBe(false)
+  expect(await fixture.signal()).toBeUndefined()
+  expect(server.exitCode).toBeNull()
+})
 
 test("discovers a registered service", async () => {
   await using fixture = await serviceFixture()
@@ -187,4 +234,3 @@ test("stop escalates when the registration disappears before the process exits",
   expect(await Bun.file(registration).exists()).toBe(false)
   await existing.exited
 })
-
