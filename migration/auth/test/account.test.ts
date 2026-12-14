@@ -22,6 +22,38 @@ function quota() {
 }
 
 describe("claude account rotation", () => {
+  test.each(["retry-after", "window-reset"])("an available subscription returns after its %s, not seven days later", async (hint) => {
+    const seen: string[] = []
+    let exhausted = true
+    const upstream = Bun.serve({ port: 0, fetch(request) {
+      const token = request.headers.get("authorization") ?? ""
+      seen.push(token)
+      if (token === "Bearer recovered" && !exhausted) return Response.json({ content: [{ type: "text", text: "ok" }] })
+      return Response.json({ error: { type: "rate_limit_error" } }, { status: 429, headers: {
+        "anthropic-ratelimit-unified-7d-status": "rejected",
+        ...(token === "Bearer recovered" ? hint === "retry-after" ? { "retry-after": "0" } : { "anthropic-ratelimit-unified-7d-reset": String(Math.floor(Date.now() / 1000)) } : {}),
+      } })
+    } })
+    const proxy = gateway({ accounts: () => [
+      { source: "claude2", credentials: async () => ({ accessToken: "recovered" }) },
+      { source: "claude", credentials: async () => ({ accessToken: "exhausted1" }) },
+      { source: "claude3", credentials: async () => ({ accessToken: "exhausted3" }) },
+    ], transport, upstream: upstream.url.toString() })
+    const send = () => fetch(`${proxy.url}/messages`, { method: "POST", headers: { "x-subscription-gateway": proxy.secret }, body: JSON.stringify({ model: "claude-sonnet-5-5", messages: [] }) })
+    try {
+      const first = await send()
+      expect(first.status).toBe(429)
+      await first.body?.cancel()
+      expect(seen).toEqual(["Bearer recovered", "Bearer exhausted1", "Bearer exhausted3"])
+      exhausted = false
+      seen.length = 0
+      const second = await send()
+      expect(second.status).toBe(200)
+      expect(await second.json()).toMatchObject({ content: [{ text: "ok" }] })
+      expect(seen).toEqual(["Bearer recovered"])
+    } finally { upstream.stop(true); proxy.stop() }
+  })
+
   test("a used-up account is retried on the next account, then skipped", async () => {
     const seen: string[] = []
     const upstream = Bun.serve({

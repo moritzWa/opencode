@@ -35,6 +35,8 @@ export async function classify(response: Response, phase: "refresh" | "model"): 
   const reason = reasons.has(code) ? code : "unrecognized_upstream_error"
   const wait = retryAfter(response.headers.get("retry-after"))
   const quotaWindow = phase === "model" && response.status === 429 ? (["5h", "7d", "7d_opus"] as const).find((window) => response.headers.get(`anthropic-ratelimit-unified-${window}-status`) === "rejected") : undefined
+  const reset = quotaWindow ? Number(response.headers.get(`anthropic-ratelimit-unified-${quotaWindow}-reset`)) * 1000 : undefined
+  const resetsAt = reset !== undefined && Number.isFinite(reset) && reset > 0 ? reset : undefined
   const billing = phase === "model" && response.status === 400 && code === "invalid_request_error" && error && typeof error === "object" && "message" in error && typeof error.message === "string" && error.message.includes("Your credit balance is too low to access the Anthropic API")
   const category: Category = billing ? "billing" : phase === "refresh"
     ? ["invalid_grant", "invalid_client", "unauthorized_client", "access_denied", "token_revoked"].includes(reason) || response.status === 401 || response.status === 403 ? "refresh_revoked"
@@ -43,7 +45,7 @@ export async function classify(response: Response, phase: "refresh" | "model"): 
     : quotaWindow || ["quota_exceeded", "insufficient_quota", "usage_limit_reached"].includes(reason) ? "model_quota"
       : reason === "capacity_limit" ? "capacity"
         : response.status === 429 ? "model_throttle" : "unknown"
-  return { category, status: response.status, reason: billing ? "insufficient_credits" : reason, ...(wait === undefined ? {} : { retryAfterMs: wait }), ...(quotaWindow ? { quotaWindow } : {}) }
+  return { category, status: response.status, reason: billing ? "insufficient_credits" : reason, ...(wait === undefined ? {} : { retryAfterMs: wait }), ...(quotaWindow ? { quotaWindow } : {}), ...(resetsAt === undefined ? {} : { resetsAt }) }
 }
 
 function networkCode(detail: Failure) {
@@ -85,5 +87,6 @@ export function readFailure(error: { type?: string; message?: string; response?:
   const status = "status" in detail && typeof detail.status === "number" && Number.isInteger(detail.status) && detail.status >= 100 && detail.status <= 599 ? detail.status : undefined
   const delay = "retryAfterMs" in detail && typeof detail.retryAfterMs === "number" && Number.isFinite(detail.retryAfterMs) && detail.retryAfterMs >= 0 ? detail.retryAfterMs : undefined
   const quotaWindow = "quotaWindow" in detail ? (["5h", "7d", "7d_opus"] as const).find((item) => item === detail.quotaWindow) : undefined
-  return { category, reason: detail.reason, ...(status === undefined ? {} : { status }), ...(delay === undefined ? {} : { retryAfterMs: delay }), ...("exhausted" in detail && detail.exhausted === true ? { exhausted: true } : {}), ...(quotaWindow ? { quotaWindow } : {}) }
+  const resetsAt = "resetsAt" in detail && typeof detail.resetsAt === "number" && Number.isFinite(detail.resetsAt) && detail.resetsAt > 0 ? detail.resetsAt : undefined
+  return { category, reason: detail.reason, ...(status === undefined ? {} : { status }), ...(delay === undefined ? {} : { retryAfterMs: delay }), ...("exhausted" in detail && detail.exhausted === true ? { exhausted: true } : {}), ...(quotaWindow ? { quotaWindow } : {}), ...(resetsAt === undefined ? {} : { resetsAt }) }
 }

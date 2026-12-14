@@ -54,13 +54,14 @@ const claudeFor = {
 const COOLDOWN = 30 * 60 * 1000
 const HOUR = 60 * 60 * 1000
 
-// A 5h or 7d rejection should not be retried on that account every request.
-// A short Retry-After is not evidence the weekly window reset.
-export function accountCoolMs(failure: Failure) {
+// Window names describe the allowance, not the time remaining until its reset.
+// Prefer the rejected window's reset, then Retry-After, before guessing a duration.
+export function accountCoolMs(failure: Failure, now = Date.now()) {
+  if (failure.resetsAt !== undefined) return Math.max(0, failure.resetsAt - now)
+  if (failure.retryAfterMs !== undefined) return Math.min(failure.retryAfterMs, 7 * 24 * HOUR)
   if (failure.quotaWindow === "7d" || failure.quotaWindow === "7d_opus") return 7 * 24 * HOUR
   if (failure.quotaWindow === "5h") return 5 * HOUR
   if (failure.category === "billing") return 12 * HOUR
-  if (failure.retryAfterMs && failure.retryAfterMs > 0) return Math.min(failure.retryAfterMs, 7 * 24 * HOUR)
   return COOLDOWN
 }
 
