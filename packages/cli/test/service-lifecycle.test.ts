@@ -472,7 +472,8 @@ async function stopped(home: Home) {
   const entries = await fs.readdir(directory).catch(() => [])
   // Lock acquisition retains the shared parent directory, but every released lease must be gone.
   expect(entries.filter((name) => name !== "restart-locks")).toEqual([])
-  if (entries.includes("restart-locks")) expect(await fs.readdir(path.join(directory, "restart-locks"))).toEqual([])
+  if (entries.some((name) => name === "restart-locks"))
+    expect(await fs.readdir(path.join(directory, "restart-locks"))).toEqual([])
   const server = Bun.serve({ hostname: "127.0.0.1", port: home.port, fetch: () => new Response() })
   await server.stop(true)
 }
