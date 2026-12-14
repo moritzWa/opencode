@@ -39,6 +39,13 @@ type DraftAssistant = WritableDraft<SessionMessage.Assistant>
 
 const decodeAssistantContent = Schema.decodeUnknownSync(Schema.Array(SessionMessage.AssistantContent))
 
+/** Terminal metadata cannot forge the privileged canonical event field, including earlier progress metadata. */
+function terminalToolMetadata(data: SessionEvent.Tool.Success["data"] | SessionEvent.Tool.Failed["data"]) {
+  if (data.metadata === undefined && data.operatorReconciliation === undefined) return {}
+  const metadata = Object.fromEntries(Object.entries(data.metadata ?? {}).filter(([key]) => key !== "operatorReconciliation"))
+  return { metadata: { ...metadata, ...(data.operatorReconciliation === undefined ? {} : { operatorReconciliation: data.operatorReconciliation }) } }
+}
+
 const settleAssistant = (draft: DraftAssistant, completed: DateTime.Utc, error?: SessionMessage.Idle["error"]) => {
   if (draft.time.completed !== undefined) return
   draft.retry = undefined
@@ -376,7 +383,7 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
               status: "completed",
               input: match.state.input,
               content: event.data.content,
-              ...(event.data.metadata === undefined ? {} : { metadata: event.data.metadata }),
+              ...terminalToolMetadata(event.data),
             }),
           )
         },
@@ -396,7 +403,7 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
               error: event.data.error,
               input: typeof match.state.input === "string" ? {} : match.state.input,
               ...(event.data.content === undefined ? {} : { content: event.data.content }),
-              ...(event.data.metadata === undefined ? {} : { metadata: event.data.metadata }),
+              ...terminalToolMetadata(event.data),
             }),
           )
         },

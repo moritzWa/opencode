@@ -18,6 +18,14 @@ const RETENTION = Duration.days(7)
 const GRACE = Duration.hours(1)
 
 const EXTENSION = ".snapshot"
+
+/** Non-destructive owner probe. Unlike read, never discards malformed saved evidence. */
+export const exists = Effect.fn("CodeModeSnapshotFile.exists")(function* (runID: string) {
+  if (!safeRunID(runID)) return true
+  const fs = yield* FSUtil.Service
+  const global = yield* Global.Service
+  return yield* fs.exists(path.join(global.cache, DIRECTORY, runID + EXTENSION)).pipe(Effect.orElseSucceed(() => true))
+})
 const TEMPORARY = ".tmp"
 const encoder = new TextEncoder()
 const MAGIC_BYTES = encoder.encode(MAGIC)

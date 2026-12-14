@@ -1,6 +1,6 @@
 export * as SessionExecution from "./execution.js"
 
-import { Cause, Context, Effect, Exit, Layer } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Option } from "effect"
 import { Bus } from "../bus.js"
 import { CodeModeJob } from "../codemode/job.js"
 import { Database } from "../database/database.js"
@@ -22,6 +22,8 @@ export interface Interface {
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
   /** Checks process-local ownership, including interruption cleanup and terminal settlement. */
   readonly isActive: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
+  /** Holds admission closed while an operator mutates a genuinely idle Session. */
+  readonly withIdle?: SessionRunCoordinator.Coordinator<SessionSchema.ID, SessionRunner.RunError>["withIdle"]
   /**
    * Starts execution while idle or joins the active execution. `continued` picks up a turn a
    * restart interrupted, so queued prompts keep waiting until that turn ends.
@@ -197,6 +199,7 @@ export const layer = Layer.effect(
     return Service.of({
       active: coordinator.active,
       isActive: coordinator.isActive,
+      withIdle: coordinator.withIdle,
       interrupt: (sessionID, options) =>
         Effect.gen(function* () {
           // The user stops pending doorbells along with the current execution. Serialize
@@ -248,6 +251,7 @@ export const noopLayer = Layer.succeed(
   Service.of({
     active: Effect.succeed(new Set()),
     isActive: () => Effect.succeed(false),
+    withIdle: (_sessionID, effect) => Effect.map(effect, Option.some),
     resume: () => Effect.void,
     wake: () => Effect.void,
     interrupt: () => Effect.succeed(false),

@@ -25,6 +25,7 @@ import { SessionInbox } from "./session-inbox.js"
 import { Project } from "./project.js"
 import { SessionFork } from "./session-fork.js"
 import { Permission } from "./permission.js"
+import { SessionToolReconcile } from "./session-tool-reconcile.js"
 
 const Base = {
   sessionID: SessionID,
@@ -575,6 +576,8 @@ export namespace Tool {
       ...ToolBase,
       content: Schema.NonEmptyArray(Content),
       metadata: Schema.Record(Schema.String, Schema.Json).pipe(optional),
+      /** Privileged operator fact, never populated from tool-supplied metadata. */
+      operatorReconciliation: SessionToolReconcile.Attestation.pipe(optional),
       executed: Schema.Boolean,
       native: SessionMessage.Native.pipe(optional),
     },
@@ -597,6 +600,7 @@ export namespace Tool {
       error: SessionError.Error,
       content: Schema.NonEmptyArray(Content).pipe(optional),
       metadata: Schema.Record(Schema.String, Schema.Json).pipe(optional),
+      operatorReconciliation: SessionToolReconcile.Attestation.pipe(optional),
       executed: Schema.Boolean,
       native: SessionMessage.Native.pipe(optional),
     },

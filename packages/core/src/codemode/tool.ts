@@ -321,6 +321,9 @@ const forget = (runID: string, run: LiveRun) => {
 /** Whether the next server owns this run, through a snapshot or explicit nonresumable-job recovery. */
 export const savedRun = (runID: string) => runs.get(runID)?.status === "saved" || unresumable.has(runID)
 
+/** Any retained owner must reconcile its own call before an operator may replace its outcome. */
+export const hasRun = (runID: string) => runs.has(runID) || unresumable.has(runID)
+
 // The data of waits that saw their run suspend: that waiter's cancel must keep the snapshot a later wait resumes.
 const detached = new WeakSet<RunData>()
 
