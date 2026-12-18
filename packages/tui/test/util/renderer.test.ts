@@ -43,7 +43,8 @@ test("skips the title from suspend until resume completes and destroys a suspend
 
 // OpenTUI clears the flag before it emits FRAME, so count the times it is raised.
 function countRepaints(renderer: object) {
-  const state = { forced: 0, value: Reflect.get(renderer, "forceFullRepaintRequested") as boolean }
+  if (!("forceFullRepaintRequested" in renderer)) throw new Error("renderer has no forceFullRepaintRequested")
+  const state = { forced: 0, value: renderer.forceFullRepaintRequested === true }
   Object.defineProperty(renderer, "forceFullRepaintRequested", {
     get: () => state.value,
     set: (value: boolean) => {
