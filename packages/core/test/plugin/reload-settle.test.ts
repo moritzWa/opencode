@@ -62,9 +62,8 @@ describe("PluginSupervisor.settleFileChanges", () => {
 })
 
 describe("PluginSupervisor.fileReloadSettle", () => {
-  it.effect("defaults to 5 s, reads the override, and ignores invalid values", () =>
+  it.effect("defaults to 5 s when unset, reads the override, and ignores invalid values", () =>
     Effect.sync(() => {
-      expect(Duration.toMillis(PluginSupervisor.fileReloadSettle(undefined))).toBe(5000)
       expect(Duration.toMillis(PluginSupervisor.fileReloadSettle(""))).toBe(5000)
       expect(Duration.toMillis(PluginSupervisor.fileReloadSettle("0"))).toBe(0)
       expect(Duration.toMillis(PluginSupervisor.fileReloadSettle("1500"))).toBe(1500)

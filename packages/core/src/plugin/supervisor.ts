@@ -13,17 +13,9 @@ import { PluginModule } from "./module.js"
 import { SdkPlugins } from "./sdk.js"
 import { PluginUpdate } from "./update.js"
 import { Watcher } from "../filesystem/watcher.js"
+import { fileReloadSettle } from "../config/reload-settle.js"
 
-// Every Location (a server holds dozens) reloads its plugins when a plugin file or plugin config changes, and each reload
-// blocks the server's single main thread for seconds. A save every few seconds (an agent editing a plugin, a build writing
-// files) used to reload 100 ms after each save: minutes of near-continuous stalls and a dashboard stuck on "still loading".
-// File changes now settle for a quiet period first and reload once. This window sits before the registry hold, so turns are
-// not held while edits are still arriving. Override with OPENCODE_PLUGIN_RELOAD_DEBOUNCE_MS (0 reloads right away).
-export const FILE_RELOAD_SETTLE_MS = 5_000
-export const fileReloadSettle = (env: string | undefined = process.env.OPENCODE_PLUGIN_RELOAD_DEBOUNCE_MS) => {
-  const parsed = env === undefined || env.trim() === "" ? FILE_RELOAD_SETTLE_MS : Number(env)
-  return Duration.millis(Number.isFinite(parsed) && parsed >= 0 ? parsed : FILE_RELOAD_SETTLE_MS)
-}
+export { FILE_RELOAD_SETTLE_MS, fileReloadSettle } from "../config/reload-settle.js"
 
 /**
  * Runs `onSettled` once after file changes from any of `changes` stop for `settle`: a trailing debounce, so edits that keep
@@ -278,6 +270,7 @@ export const layer = Layer.effectDiscard(
       )
     // File-driven triggers settle before they reach `notify`, so one burst of saves is one activation.
     yield* settleFileChanges([sources.changes(), modules.changes()], fileReloadSettle(), notify)
+    yield* watch(updates.intervals().pipe(Stream.tap((next) => Effect.sync(() => (cycle = next)))))
     yield* watch(bus.subscribe([Event.Updated, SdkPlugins.Updated]))
     yield* watch(
       updates.changes().pipe(
