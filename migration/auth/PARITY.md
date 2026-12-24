@@ -55,9 +55,10 @@ gateway, which installs the actual subscription bearer token and removes API key
 - Recovery uses only Claude and OpenAI subscription candidates. Cursor and Grok
   are never recovery rungs. If all allowed candidates are unavailable, the Session
   stops with its classified error instead of selecting an unrelated provider.
-- A brief refresh failure retries Claude and tries the other account. Once its
-  authentication budget is exhausted, a refresh throttle/5xx/lock timeout may
-  move to Codex. Network failures still use the bounded provider-reachability
+- A refresh throttle retries Claude and tries the other account. Exhausting its
+  authentication request budget does not exhaust subscription quota or permit a
+  provider switch. Exhausted 5xx/lock timeouts may still move to Codex.
+  Network failures still use the bounded provider-reachability
   policy. A provider already at its usage limit is not selected.
 - Auxiliary title/compaction/generate requests do not initiate primary recovery.
   Child Sessions are not detached and revived by the plugin.

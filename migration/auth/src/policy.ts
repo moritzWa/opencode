@@ -14,15 +14,14 @@ const giveUp = new Set(["refresh_network", "upstream_network"])
 export function boundRetry(event: { attempt?: number; error: { type: string; message: string; response?: { body: string } }; decision: { retry: false } | { retry: true; delay: number } }, elsewhere = true) {
   const detail = readFailure(event.error)
   if (!detail) return
-  if (detail.exhausted && ["refresh_throttle", "refresh_server", "refresh_pending"].includes(detail.category)) {
+  if (detail.exhausted && ["refresh_server", "refresh_pending"].includes(detail.category)) {
     event.decision = { retry: false }
     return
   }
   if (detail.category === "refresh_throttle" || detail.category === "model_throttle") {
-    if (!event.decision.retry) {
-      const backoff = Math.min(1000 * 2 ** Math.max(0, (event.attempt ?? 2) - 2), 60_000)
-      event.decision = { retry: true, delay: detail.retryAfterMs ?? backoff }
-    }
+    const backoff = Math.min(1000 * 2 ** Math.max(0, (event.attempt ?? 2) - 2), 60_000)
+    const delay = event.decision.retry ? event.decision.delay : detail.retryAfterMs ?? backoff
+    event.decision = { retry: true, delay: Math.max(delay, detail.retryAfterMs ?? 0) }
     return
   }
   if (transient.has(detail.category)) {
@@ -114,10 +113,10 @@ const otherSubscription = (failed: ModelRef, codex = true): ModelRef[] => {
 }
 
 export function fallback(input: { failure: Failure; failed: ModelRef; directory?: string; available: readonly ModelRef[]; tried?: readonly string[]; held?: readonly string[]; persistent?: boolean; codex?: boolean }): ModelRef | undefined {
-  // Exhausting authentication includes persistent refresh throttles, not model
-  // throttles. The gateway already tried the other account within one budget.
+  // Exhausting a refresh budget is not exhausting subscription quota. A refresh
+  // throttle must wait on the same provider, even after every account was tried.
   // Network failures still require evidence of a persistent, provider-specific outage.
-  const auth = input.failure.exhausted === true && ["refresh_revoked", "refresh_invalid", "credential_store", "refresh_throttle", "refresh_server", "refresh_pending"].includes(input.failure.category)
+  const auth = input.failure.exhausted === true && ["refresh_revoked", "refresh_invalid", "credential_store", "refresh_server", "refresh_pending"].includes(input.failure.category)
   const stuck = input.persistent === true && giveUp.has(input.failure.category)
   if (!auth && !stuck && !["model_quota", "billing", "capacity"].includes(input.failure.category)) return
   return otherSubscription(input.failed, input.codex).find((model) => !input.held?.includes(model.providerID) && !input.tried?.some((key) => key === `${model.providerID}/${model.id}` || key === `${model.providerID}/*`) && input.available.some((item) => item.providerID === model.providerID && item.id === model.id))

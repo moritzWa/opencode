@@ -18,12 +18,12 @@ describe("recovery does not leave Claude on a network blip", () => {
     expect(event.decision.retry).toBe(true)
   })
 
-  test("an exhausted refresh throttle switches to Sol after the auth budget", () => {
+  test("an exhausted refresh throttle waits on Claude after the auth budget", () => {
     const failure = { category: "refresh_throttle" as const, reason: "rate_limit_error", exhausted: true, status: 429 }
-    expect(fallback({ failure, failed: sonnet, available: [sol] })).toEqual(sol)
+    expect(fallback({ failure, failed: sonnet, available: [sol], persistent: true })).toBeUndefined()
     const event = { error: { type: "provider.error", message: failure.reason, response: { body: JSON.stringify({ subscription: failure }) } }, decision: { retry: true as const, delay: 1000 } as { retry: true; delay: number } | { retry: false } }
     boundRetry(event)
-    expect(event.decision.retry).toBe(false)
+    expect(event.decision.retry).toBe(true)
   })
 
   test("a connection that is still down after a few tries leaves Claude", () => {
