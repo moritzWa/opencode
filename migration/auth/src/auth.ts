@@ -15,6 +15,8 @@ export interface AuthOptions {
 
 const transient = (failure: Failure) => ["refresh_throttle", "refresh_network", "refresh_server"].includes(failure.category)
 
+export const TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+
 // Four accounts must fit inside the gateway's single 60-second auth budget.
 export const ACCOUNT_REFRESH = { budgetMs: 10_000, maxAttempts: 1, attemptTimeoutMs: 8_000 } as const
 
@@ -25,14 +27,15 @@ const shared = globalThis as typeof globalThis & { [key: symbol]: Map<string, { 
 const accounts = shared[accountKey] ??= new Map<string, { auth: SubscriptionAuth; references: number }>()
 
 export function sharedAuth(key: string, options: Omit<AuthOptions, "diagnostics">) {
-  const entry = accounts.get(key) ?? { auth: new SubscriptionAuth(options), references: 0 }
-  accounts.set(key, entry)
+  const cacheKey = JSON.stringify([key, options.tokenURL ?? TOKEN_URL])
+  const entry = accounts.get(cacheKey) ?? { auth: new SubscriptionAuth(options), references: 0 }
+  accounts.set(cacheKey, entry)
   entry.references++
   return {
     auth: entry.auth,
     release() {
       entry.references--
-      if (entry.references === 0) accounts.delete(key)
+      if (entry.references === 0) accounts.delete(cacheKey)
     },
   }
 }
@@ -110,7 +113,7 @@ export class SubscriptionAuth {
         const locked = await read()
         if (locked && locked.accessToken !== initial.accessToken && locked.expiresAt > now() + 60_000) return locked
         const timeout = AbortSignal.timeout(Math.max(1, Math.min(this.options.attemptTimeoutMs ?? 15_000, deadline - now())))
-        const response = await fetch(this.options.tokenURL ?? "https://claude.ai/v1/oauth/token", {
+        const response = await fetch(this.options.tokenURL ?? TOKEN_URL, {
           method: "POST", signal: AbortSignal.any([signal, timeout]),
           headers: { "content-type": "application/x-www-form-urlencoded" },
           body: new URLSearchParams({ grant_type: "refresh_token", client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e", refresh_token: initial.refreshToken }),

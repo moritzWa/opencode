@@ -66,6 +66,10 @@ gateway, which installs the actual subscription bearer token and removes API key
 
 ## Intentional corrections
 
+- Refresh uses the current Claude CLI endpoint,
+  `https://platform.claude.com/v1/oauth/token`, not the pinned transport
+  dependency's stale `claude.ai` URL. Coordinator identity includes that endpoint,
+  so a hot reload cannot retain an old-host refresher.
 - Refresh throttle, network failure, upstream 5xx, rejected/revoked credentials,
   malformed refresh responses, store failures, and another refresher holding the
   lock have distinct structured categories. No network/5xx failure is fabricated

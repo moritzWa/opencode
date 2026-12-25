@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { pathToFileURL } from "node:url"
-import { ACCOUNT_REFRESH, sharedAuth, SubscriptionAuth } from "../src/auth.ts"
+import { ACCOUNT_REFRESH, sharedAuth, SubscriptionAuth, TOKEN_URL } from "../src/auth.ts"
 import { ClaudeFailure } from "../src/failure.ts"
 import { gateway } from "../src/gateway.ts"
 
@@ -15,6 +15,22 @@ const transport = {
   getNextBetaToExclude: () => null,
   addExcludedBeta: () => {},
 } as never
+
+test("refresh uses the current Claude CLI endpoint and does not reuse an old-host coordinator", () => {
+  expect(TOKEN_URL).toBe("https://platform.claude.com/v1/oauth/token")
+  const key = crypto.randomUUID()
+  const store = {
+    read: async () => ({ accessToken: "fixture", refreshToken: "fixture", expiresAt: 0 }),
+    write: async () => true,
+  }
+  const old = sharedAuth(key, { store, tokenURL: "https://claude.ai/v1/oauth/token" })
+  const current = sharedAuth(key, { store })
+  const explicit = sharedAuth(key, { store, tokenURL: TOKEN_URL })
+  try {
+    expect(current.auth).not.toBe(old.auth)
+    expect(current.auth).toBe(explicit.auth)
+  } finally { old.release(); current.release(); explicit.release() }
+})
 
 test("separately evaluated Location modules share the same refresh and error identity", async () => {
   const second = await import(pathToFileURL(import.meta.dir + "/../src/auth.ts").href + "?location=" + crypto.randomUUID())
