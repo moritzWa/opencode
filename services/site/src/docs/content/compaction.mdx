@@ -42,8 +42,9 @@ or request compaction yourself before the automatic one.
 
 ## Fallback models
 
-The compaction agent's model writes local summaries. Configure backups so an
-exhausted subscription does not block compaction:
+The compaction agent's model writes local summaries; without one, the session's
+model does, and reads its own prompt cache. Configure backups so an exhausted
+subscription does not block compaction:
 
 ```jsonc
 {
@@ -53,7 +54,7 @@ exhausted subscription does not block compaction:
 }
 ```
 
-Backups are tried in order, then the session's model. Each model is tried once
+Backups are tried in order after the compaction model fails, then the session's model. Each model is tried once
 per compaction. Rate-limit, quota and authentication failures cool that model
 down for at least 30 minutes, or its longer retry-after interval. The chat's
 selected model does not change. If every model fails, the original history stays

@@ -725,6 +725,21 @@ it.effect("falls back from a pinned compaction model without leaving an orphan c
   }),
 )
 
+it.effect("without a pinned compaction model the chat's own model summarizes before any backup", () =>
+  Effect.gen(function* () {
+    requests = []
+    const compaction = yield* SessionCompaction.Service
+    yield* compaction.transform((editor) =>
+      editor.configure({ fallbackModels: [Model.Ref.parse("test/quota-backup")] }),
+    )
+    const session = yield* insertSession(Session.ID.make("ses_compaction_own_model"))
+    expect(
+      yield* compaction.compact({ reason: "overflow", context: loaded(session, [textUser("Summarize my work")]) }),
+    ).toEqual({ status: "completed" })
+    expect(requests.map((request) => String(request.model.id))).toEqual(["summary-model"])
+  }),
+)
+
 it.effect("compaction tries every configured fallback once and cools exhausted models without changing the chat", () =>
   Effect.gen(function* () {
     requests = []
