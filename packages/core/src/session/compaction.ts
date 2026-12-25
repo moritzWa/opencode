@@ -306,9 +306,9 @@ export const layer = Layer.effect(
       native: boolean,
     ) {
       const agent = native ? undefined : yield* agents.get(Agent.ID.make("compaction"))
-      const preferred = native
-        ? []
-        : [agent?.model, ...(state.get().fallbackModels ?? [])].filter((ref) => ref !== undefined)
+      // Without a pinned compaction model the chat's own model writes the summary and reads its prompt cache. Backups
+      // only follow a failure.
+      const preferred = native || !agent?.model ? [] : [agent.model, ...(state.get().fallbackModels ?? [])]
       const now = yield* Clock.currentTimeMillis
       let model = context.model
       for (const ref of preferred) {
