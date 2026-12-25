@@ -5,7 +5,7 @@ import { Integration, Model } from "@opencode/plugin"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { sharedAuth } from "./auth.ts"
+import { sharedAuth, ACCOUNT_REFRESH } from "./auth.ts"
 import { Diagnostics } from "./diagnostics.ts"
 import { legacy, accountStore } from "./legacy.ts"
 import { gateway, type AccountAttempt } from "./gateway.ts"
@@ -37,7 +37,7 @@ export const SubscriptionPlugin: Plugin = {
     const source = typeof context.options.accountSource === "string" ? context.options.accountSource : modules.preferredSource()
     const account = accounts.find((item) => item.source === source) ?? accounts[0]
     const diagnostics = new Diagnostics(typeof context.options.diagnostics === "string" ? context.options.diagnostics : join(homedir(), ".local/share/opencode-v2/claude-subscription/diagnostics.sqlite"))
-    const auths = new Map(accounts.map((item) => [item.source, sharedAuth(JSON.stringify([item.source, item.configDir]), { store: accountStore(item, modules) })]))
+    const auths = new Map(accounts.map((item) => [item.source, sharedAuth(JSON.stringify([item.source, item.configDir]), { ...ACCOUNT_REFRESH, store: accountStore(item, modules) })]))
     const integrationID = Integration.ID.make("anthropic")
     const proxy = gateway({ accounts: async () => {
       const connection = await context.integration.connection.active(integrationID).catch(() => undefined)

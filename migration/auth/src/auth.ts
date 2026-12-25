@@ -15,8 +15,14 @@ export interface AuthOptions {
 
 const transient = (failure: Failure) => ["refresh_throttle", "refresh_network", "refresh_server"].includes(failure.category)
 
-// Plugin setup runs once per Location; refresh coordination must not.
-const accounts = new Map<string, { auth: SubscriptionAuth; references: number }>()
+// Four accounts must fit inside the gateway's single 60-second auth budget.
+export const ACCOUNT_REFRESH = { budgetMs: 10_000, maxAttempts: 1, attemptTimeoutMs: 8_000 } as const
+
+// The loader clears local module caches for each Location and reload. A module
+// variable is not process-wide: it creates independent refresh storms.
+const accountKey = Symbol.for("opencode.claude-subscription.accounts.v1")
+const shared = globalThis as typeof globalThis & { [key: symbol]: Map<string, { auth: SubscriptionAuth; references: number }> | undefined }
+const accounts = shared[accountKey] ??= new Map<string, { auth: SubscriptionAuth; references: number }>()
 
 export function sharedAuth(key: string, options: Omit<AuthOptions, "diagnostics">) {
   const entry = accounts.get(key) ?? { auth: new SubscriptionAuth(options), references: 0 }
@@ -35,6 +41,7 @@ export class SubscriptionAuth {
   private pending?: { promise: Promise<Credentials>; controller: AbortController; users: number }
   private cached?: Credentials
   private cooling?: { until: number; failure: Failure }
+  private failures = 0
   constructor(readonly options: AuthOptions) {}
 
   async credentials(signal: AbortSignal, force = false): Promise<Credentials> {
@@ -80,8 +87,12 @@ export class SubscriptionAuth {
     const stored = await read()
     const initial = stored && stored.expiresAt > now() + 60_000 ? stored : this.cached && this.cached.expiresAt > (stored?.expiresAt ?? 0) ? this.cached : stored
     if (!initial) throw new ClaudeFailure({ category: "credential_store", reason: "missing_credentials" })
-    if (!force && initial.expiresAt > now() + 60_000) return initial
-    if (this.cooling && this.cooling.until > now()) throw new ClaudeFailure(this.cooling.failure)
+    if (!force && initial.expiresAt > now() + 60_000) {
+      this.failures = 0
+      this.cooling = undefined
+      return initial
+    }
+    if (this.cooling && this.cooling.until > now()) throw new ClaudeFailure({ ...this.cooling.failure, retryAfterMs: this.cooling.until - now() })
     let failure: Failure = { category: "refresh_invalid", reason: "missing_refresh_token" }
     for (let attempt = 0; attempt < (this.options.maxAttempts ?? 8); attempt++) {
       signal.throwIfAborted()
@@ -111,6 +122,8 @@ export class SubscriptionAuth {
             const next = { accessToken: data.access_token, refreshToken: typeof data.refresh_token === "string" ? data.refresh_token : initial.refreshToken, expiresAt: typeof data.expires_at === "number" && data.expires_at > now() ? data.expires_at : now() + (typeof data.expires_in === "number" ? data.expires_in : 36000) * 1000 }
             if (next.expiresAt <= now() + 60_000) throw new ClaudeFailure({ category: "refresh_invalid", status: response.status, reason: "invalid_expiry" })
             this.cached = next
+            this.failures = 0
+            this.cooling = undefined
             if (!await this.options.store.write(next, initial).catch(() => false)) throw new ClaudeFailure({ category: "credential_store", reason: "refresh_write_failed" })
             this.options.diagnostics?.record({ category: "unknown", reason: "refresh_success", status: response.status }, "refresh_saved")
             return next
@@ -124,9 +137,13 @@ export class SubscriptionAuth {
       if (delay >= deadline - now()) break
       if (delay > 0) await sleep(delay, signal)
     }
-    const exhausted = { ...failure, exhausted: true }
-    if (transient(failure) || failure.category === "refresh_pending")
-      this.cooling = { until: now() + Math.max(failure.retryAfterMs ?? 30_000, 1000), failure: exhausted }
+    let exhausted = { ...failure, exhausted: true }
+    if (transient(failure) || failure.category === "refresh_pending") {
+      const delay = Math.max(failure.retryAfterMs ?? Math.min(30_000 * 2 ** this.failures++, 300_000), 1000)
+      const until = now() + delay
+      exhausted = { ...exhausted, retryAfterMs: delay, resetsAt: until }
+      this.cooling = { until, failure: exhausted }
+    }
     this.options.diagnostics?.record(exhausted, "stop")
     throw new ClaudeFailure(exhausted)
   }

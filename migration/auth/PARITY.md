@@ -70,12 +70,14 @@ gateway, which installs the actual subscription bearer token and removes API key
   malformed refresh responses, store failures, and another refresher holding the
   lock have distinct structured categories. No network/5xx failure is fabricated
   into a quota or a generic 429.
-- Transient refresh work has a 25-second per-account deadline, at most eight exchanges, a
-  per-exchange 15-second timeout bounded by the remaining deadline, and an
-  abort-aware backoff. Retry-After is respected without sleeping beyond the
-  budget. The gateway caps all authentication work and account hops at 60 seconds,
+- Production refresh work gives each account one exchange, an 8-second HTTP
+  timeout and a 10-second budget, so all four accounts fit before the gateway's
+  deadline. Failed refreshes share an increasing 30-second to 5-minute cooldown
+  across chats; an explicit Retry-After takes precedence. The gateway caps all
+  authentication work and account hops at 60 seconds,
   below Core's 90-second headers deadline. Exhaustion remains a structured error.
-- Locations lease one shared refresh coordinator per account. Cancelling one
+- Locations and re-evaluated plugin modules lease one process-global refresh
+  coordinator and error constructor per account. Cancelling one
   caller does not cancel another; exhausted refreshes share a Retry-After cooldown.
   Fresh credentials written by another process bypass that cooldown.
 - Compaction uses the semantic watchdog across requests and retries, including

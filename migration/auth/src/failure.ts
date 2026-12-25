@@ -11,12 +11,19 @@ export interface Failure {
   resetsAt?: number
 }
 
-export class ClaudeFailure extends Error {
+class FailureError extends Error {
   constructor(readonly detail: Failure) {
     super(`Claude subscription ${detail.category}: ${detail.reason}`)
     this.name = "ClaudeFailure"
   }
 }
+
+// Local plugin graphs are re-evaluated for each Location and on reload. Shared
+// refreshes must reject with the same error constructor in every graph.
+const errorKey = Symbol.for("opencode.claude-subscription.failure.v1")
+const errors = globalThis as typeof globalThis & { [key: symbol]: typeof FailureError | undefined }
+export const ClaudeFailure = errors[errorKey] ??= FailureError
+export type ClaudeFailure = FailureError
 
 export function retryAfter(value: string | null, now = Date.now()) {
   if (value === null) return undefined
