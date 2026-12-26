@@ -20,6 +20,10 @@
     "./*": "./src/*.ts"
   },
   "imports": {
+    "#context-quota": {
+      "bun": "./src/context-quota.bun.ts",
+      "default": "./src/context-quota.ts"
+    },
     "#global-roots": {
       "workerd": "./src/global-roots.workerd.ts",
       "default": "./src/global-roots.ts"

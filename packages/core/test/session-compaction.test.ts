@@ -452,6 +452,18 @@ it.effect("auto compaction estimates current content against the buffered prompt
     const inputLimited = { context: 400_000, input: 272_000, output: 128_000 }
     expect(yield* due(input(231_199, inputLimited))).toBe(false)
     expect(yield* due(input(231_200, inputLimited))).toBe(true)
+    // The selected model, not the last assistant's model, owns the budget after a switch.
+    const switched = input(620_000, { context: 872_000, input: 872_000, output: 128_000 })
+    const pinned = {
+      ...switched,
+      session: { ...session, metadata: { maxContextSession: session.id } },
+      model: {
+        ...switched.model,
+        ref: Model.Ref.make({ id: Model.ID.make("gpt-6.3-astra"), providerID: Provider.ID.make("openai") }),
+      },
+    }
+    expect(yield* due(pinned, { measured: 799_999, estimated: 0 })).toBe(false)
+    expect(yield* due(pinned, { measured: 800_000, estimated: 0 })).toBe(true)
     const native = (tokens: number, limit: { context: number; input?: number; output: number } = inputLimited) => {
       const selected = input(tokens, limit)
       return { ...selected, model: { ...selected.model, compaction: { type: "native" as const } } }

@@ -18,6 +18,7 @@ import { mkdir, writeFile } from "node:fs/promises"
 import { useRoute, useRouteData } from "../../context/route"
 import { createStore, reconcile } from "solid-js/store"
 import { useData } from "../../context/data"
+import { contextBudget } from "@opencode/util/context-budget"
 import { SplitBorder } from "../../ui/border"
 import { useSessionLinks } from "../../ui/session-link"
 import { useInlineMath } from "../../ui/inline-math"
@@ -1282,6 +1283,29 @@ export function Session(props: {
             }}
           />
         ))
+      },
+    },
+    {
+      title: session()?.metadata?.maxContextSession === route.sessionID ? "Use automatic context" : "Use max context",
+      id: "session.context.toggle",
+      group: "Session",
+      slash: { name: "context-mode" },
+      run: () => {
+        dialog.clear()
+        const current = session()
+        if (!current) return
+        const selected = local.model.current()
+        const model = models().find((m) => m.providerID === selected?.providerID && m.id === selected?.modelID)
+        const pinned = current.metadata?.maxContextSession === current.id
+        const metadata = { ...current.metadata, maxContextSession: pinned ? null : current.id }
+        if (!pinned && (!model || !contextBudget({ id: current.id, metadata }, model, model.limit))) {
+          toast.show({ message: "Select a supported long-context Astra, Sonnet or Opus model first.", variant: "info" })
+          return
+        }
+        void client.api.session
+          .update({ sessionID: current.id, metadata })
+          .then(() => toast.show({ message: pinned ? "Context: Auto" : "Context: Max", variant: "info" }))
+          .catch((error) => toast.error(error))
       },
     },
     {
