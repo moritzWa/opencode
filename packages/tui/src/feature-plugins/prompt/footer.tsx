@@ -8,6 +8,9 @@ import { stringWidth } from "../../util/string-width"
 import { createGoal, GoalStatus } from "./goal"
 import { busyCounts, busyTab } from "../../routes/session/composer/tabs"
 import { useConfig } from "../../config"
+import { contextBudget } from "@opencode/util/context-budget"
+import { useLocal } from "../../context/local"
+import { Locale } from "../../util/locale"
 
 const money = new Intl.NumberFormat("en-US", {
   style: "currency",
@@ -22,6 +25,7 @@ export function PromptFooter(props: {
   hints?: boolean
 }) {
   const dimensions = useTerminalDimensions()
+  const local = useLocal()
   const [liveHovered, setLiveHovered] = createSignal(false)
   const counts = createMemo(() =>
     props.sessionID
@@ -35,14 +39,22 @@ export function PromptFooter(props: {
     if (!props.sessionID) return []
     const session = props.context.data.session.get(props.sessionID)
     if (!session) return []
+    const models = props.context.data.location.model.list(session.location)
+    const selected = local.model.current()
+    const model = models?.find((m) => m.providerID === selected?.providerID && m.id === selected?.modelID)
+    const budget = model && contextBudget(session, model, model.limit)
     const usage = contextUsage(
       props.context.data.session.message.list(props.sessionID),
-      props.context.data.location.model.list(session.location),
+      models,
       session.revert?.messageID,
     )
     const cost = props.context.data.session.cost(props.sessionID)
     return [
-      usage ? formatContextUsage(usage.tokens, usage.percent) : undefined,
+      usage && budget
+        ? `${Locale.number(usage.tokens)} / ${Locale.number(budget.tokens)} · ${budget.pinned ? "Max" : "Auto"}`
+        : usage
+          ? formatContextUsage(usage.tokens, usage.percent)
+          : undefined,
       cost > 0 ? money.format(cost) : undefined,
     ].filter((item): item is string => Boolean(item))
   })

@@ -13,6 +13,7 @@ import {
 import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
 import type { SessionError } from "@opencode/schema/session-error"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { contextBudget } from "@opencode/util/context-budget"
 import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
 import { SessionWatchdog } from "./runner/watchdog.js"
 import { Agent } from "../agent.js"
@@ -337,10 +338,7 @@ export const layer = Layer.effect(
 
       // Only the user compacts when automatic compaction is off, overflow included.
       if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
-      if (
-        trigger.reason === "auto" &&
-        !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
-      )
+      if (trigger.reason === "auto" && !due(context, automaticCeiling(context, settings.buffer), trigger.estimate))
         return { status: "skipped" }
       const held = precomputed.get(context.session.id)
       if (trigger.reason === "auto") {
@@ -472,7 +470,7 @@ export const layer = Layer.effect(
       if (context.model.compaction?.type === "native") return
       // An unknown window has an infinite ceiling, which this never reaches. Past the ceiling it still starts: at the
       // end of a turn, the next prompt then swaps it in instead of waiting for a summary.
-      const ceiling = calculateCeiling(context.model.limit, settings.buffer)
+      const ceiling = automaticCeiling(context, settings.buffer)
       const estimate = given ?? estimatePrompt(context)
       const first = context.messages.find((message) => hasMeasuredPrompt(message, context.model.ref))
       const cycleStart = first?.type === "assistant" && first.tokens ? promptTokens(first.tokens) : 0
@@ -1186,6 +1184,15 @@ const DURATION_UNITS = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000
 const cacheLifetime = (ttl: string | undefined) => {
   const match = ttl?.match(/^(\d+)(ms|s|m|h|d)$/)
   return match ? Number(match[1]) * DURATION_UNITS[match[2] as keyof typeof DURATION_UNITS] : CACHE_LIFETIME
+}
+
+// Only change when to summarize. Summaries and overflow retries retain the model's full input budget.
+function automaticCeiling(context: SessionContext.Loaded, buffer: Settings["buffer"]) {
+  const epoch = previousCompaction(context.messages)?.id ?? "initial"
+  return (
+    contextBudget(context.session, context.model.ref, context.model.limit, epoch)?.tokens ??
+    calculateCeiling(context.model.limit, buffer)
+  )
 }
 
 /** History loads from the latest completed compaction, so a previous one is always the first message. */
